@@ -1,0 +1,26 @@
+# Heavy upstream dependencies, binary fixtures & simulation renders
+upstream/so101-chess/third_party/
+upstream/so101-chess/play/results_dryrun/videos/
+upstream/so101-chess/docs/figures/
+upstream/so101-chess/chess_sim/assets/preview/
+
+# Local archives, datasets & model checkpoints
+archive/
+datasets/
+models/
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.parquet
+*.npz
+*.mp4
+*.png
+*.jpg
+*.pdf
+
+# Python & OS caches
+__pycache__/
+*.pyc
+.venv/
+venv/

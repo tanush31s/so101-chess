@@ -1,0 +1,23 @@
+# Separate upstream git clone
+
+# Local secrets & machine-specific overrides
+.env
+*.local.yaml
+
+# Local archives, datasets & model checkpoints
+archive/
+datasets/
+models/
+*.pt
+*.pth
+*.onnx
+*.parquet
+*.npz
+*.mp4
+
+# Python & OS caches
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store

@@ -1,0 +1,3 @@
+[submodule "upstream/so101-chess"]
+	path = upstream/so101-chess
+	url = https://github.com/HakimElAyoubi/so101-chess.git

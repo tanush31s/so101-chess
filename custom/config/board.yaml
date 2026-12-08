@@ -1,0 +1,6 @@
+# Chessboard & workspace (CLAUDE.md section 5). Finalised in Phase 2C.
+rows: 8
+cols: 8
+square_size_mm: 24.6               # measured via Phase 2C ray-plane fit (24.41 mm rank x 24.80 mm file)
+board_height_mm: 0.5               # flat designer sheet chessboard directly on the table plane
+orientation: black                 # arm sits behind Black (h8/a8 near base, a1/h1 far)

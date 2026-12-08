@@ -1,0 +1,56 @@
+{
+  "sessions": {
+    "0": {
+      "dx": 0.09527,
+      "dy": 0.022214,
+      "yaw_deg": 10.1951,
+      "scale_rank": 0.87166,
+      "scale_file": 0.88574,
+      "rms_mm": 1.995,
+      "rms_px": 7.612,
+      "n": 4,
+      "n_used": 4,
+      "board_height_mm": 0.5,
+      "square_size_mm": 24.6,
+      "square_rank_mm": 24.41,
+      "square_file_mm": 24.8,
+      "orientation": "black",
+      "clicked_outer_px": [
+        [
+          559.0,
+          776.0
+        ],
+        [
+          1324.0,
+          794.0
+        ],
+        [
+          1311.0,
+          66.0
+        ],
+        [
+          591.0,
+          50.0
+        ]
+      ],
+      "board_centre_world": [
+        0.30727,
+        0.02221,
+        0.0005
+      ],
+      "drop_xy": [
+        0.3073,
+        -0.122
+      ],
+      "spare_xy": [
+        0.2873,
+        -0.162
+      ],
+      "source": "Phase 2C (4-corner ray-plane fit, sq=24.4x24.8mm, 2026-12-08 13:34:10)",
+      "time": "2026-12-08T13:34:10"
+    }
+  },
+  "episodes": {
+    "0": 0
+  }
+}

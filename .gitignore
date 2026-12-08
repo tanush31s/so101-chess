@@ -21,3 +21,7 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+
+# Raw Phase 2 calibration image captures & auto-generated MuJoCo scene XMLs
+custom/calibration/output/
+custom/sim/

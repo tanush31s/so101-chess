@@ -1,0 +1,26 @@
+# Wrist camera (SO-101 gripper) -- see CLAUDE.md section 4.
+device_name: "USB 2.0 Camera: HD USB Camera"
+device: /dev/v4l/by-id/usb-HD_Camera_Manufacturer_USB_2.0_Camera-video-index0   # SO101_WRIST_CAM in .env overrides
+backend: V4L2
+fourcc: MJPG
+calib_resolution: [1920, 1080]     # Phase 2A intrinsics (matches upstream W, H)
+runtime_resolution: [1280, 720]    # recording / gameplay
+
+# v4l2 controls applied when the camera is opened
+controls:
+  power_line_frequency: 1          # 50 Hz
+# During calibration captures exposure / white balance are locked so frames stay consistent
+calibration_controls:
+  auto_exposure: 1                 # 1 = manual, 3 = aperture priority
+  exposure_time_absolute: 157      # tune for your lighting (1..5000, 100 us units)
+  white_balance_automatic: 0
+  white_balance_temperature: 4600
+
+# Jaw-free part of the image (u0, u1, v0, v1 as fractions of width / height).
+# PLACEHOLDER: measure from a live frame after mounting (our camera is rolled 90 deg vs upstream).
+image_window: [0.0, 1.0, 0.0, 1.0]
+
+# Calibration target: toy chessboard, 8x8 squares of 26 mm -> 7x7 inner corners (symmetric!)
+target:
+  inner_corners: [8, 5]
+  square_mm: 25.0

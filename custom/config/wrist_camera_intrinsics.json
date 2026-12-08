@@ -1,0 +1,72 @@
+{
+  "model": "pinhole",
+  "K": [
+    [
+      1005.7669946260996,
+      0.0,
+      928.0919763836473
+    ],
+    [
+      0.0,
+      1007.3086392865131,
+      539.605732792691
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "rms_px": 1.0438,
+  "image_size": [
+    1920,
+    1080
+  ],
+  "fov_deg": {
+    "horizontal": 87.3,
+    "vertical": 56.4,
+    "diagonal": 95.2
+  },
+  "n_images": 31,
+  "target": "9x6 squares of 25 mm",
+  "pattern_inner_corners": [
+    8,
+    5
+  ],
+  "square_m": 0.025,
+  "dist_k1k2p1p2k3": [
+    0.20058164484830052,
+    -0.24032094026260395,
+    -0.01865165397711219,
+    0.001787022392827398,
+    0.10757481111261691
+  ],
+  "runtime_size": [
+    1280,
+    720
+  ],
+  "K_runtime": [
+    [
+      670.5113,
+      0.0,
+      618.728
+    ],
+    [
+      0.0,
+      671.5391,
+      359.7372
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "K_runtime_note": "K scaled to runtime_size assuming that mode is a full-sensor downscale: verify before use",
+  "created": "2026-12-08 11:20:24",
+  "captures_dir": "custom/calibration/output/intrinsics_20261208_111329",
+  "alternatives_rms_px": {
+    "pinhole": 1.043800174248637,
+    "fisheye": 1.194795827305776
+  }
+}

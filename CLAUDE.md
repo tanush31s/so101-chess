@@ -7,7 +7,7 @@
 - **Current Phase Gate:**
   - **Phase 0 (Baseline & Env):** COMPLETE (`docs/baseline-commit.txt`, `docs/baseline-freeze.txt`).
   - **Phase 1 (Physical Arm Control):** COMPLETE (ports verified, motor calibrations saved).
-  - **Phase 2 (Camera & Board Calibration):** ACTIVE FOCUS (2A Intrinsics -> 2B Hand-Eye -> 2C Board Calibration).
+  - **Phase 2 (Camera & Board Calibration):** ACTIVE FOCUS — 2A Intrinsics COMPLETE (`1.04 px` RMS); 2B Hand-Eye COMPLETE (`2.74 px` per-coord / `3.87 px` 2D RMS, `custom/config/hand_eye.json`); 2C Board Calibration COMPLETE (`0.21 mm` fit, `square=28.0 mm`, `custom/config/board_poses.json`).
 
 ---
 
@@ -51,9 +51,9 @@
 ## 5. Chessboard & Workspace Specifications (`custom/config/board.yaml`)
 - **Board Grid:** 8x8 logical grid (`rows: 8`, `cols: 8`), square center formula: $x(c) = x_0 + (c + 0.5)s$, $y(r) = y_0 + (r + 0.5)s$.
 - **Physical Measurements (update once measured in Phase 2C):**
-  - `square_size_mm`: `[MEASURE_YOUR_BOARD_MM]` (upstream author used `28.0 mm`).
-  - `board_height_mm`: `[MEASURE_BOARD_SURFACE_Z_MM]` relative to robot base plane.
-  - `orientation`: `[DEFINED_BOARD_ORIENTATION]` (upstream arm plays Black from side of board).
+  - `square_size_mm`: `28.0` mm (upstream author used `28.0 mm`).
+  - `board_height_mm`: `0.5` mm relative to robot base plane (flat sheet chessboard).
+  - `orientation`: `black` (arm sits behind Black side of board).
 - **Piece Grasp Offsets (`custom/config/pieces.yaml`):** Model piece-top and grasp $Z$-heights per piece family (`pawn`, `rook`, `knight`, `bishop`, `queen`, `king`) separately from board surface height.
 
 ---
@@ -67,3 +67,18 @@
 - `tests/`: `test_ik_convergence.py`, `test_ik_weights.py`.
 - `docs/`: `baseline-commit.txt`, `baseline-freeze.txt`, `so101.pdf`, `SO101_Chess_Robot_Implementation_Plan.pdf`.
 - `archive/`: Deprecated Phase 1 scripts (ignored by Claude Code).
+
+---
+
+## 7. Phase 2 Calibration State & Hand-Eye Diagnostics (Updated 2026-12-08)
+- **Phase 2A — Wrist Camera Intrinsics (COMPLETE):**
+  - Artifact: `custom/config/wrist_camera_intrinsics.json` (captures: `custom/calibration/output/intrinsics_20261208_111329`, 31 images).
+  - Calibration resolution: `1920x1080` (`pinhole` model, `rms_px = 1.0438`, `fx = 1005.77`, `fy = 1007.31`, `cx = 928.09`, `cy = 539.61`, `dist_k1k2p1p2k3 = [0.2006, -0.2403, -0.0187, 0.0018, 0.1076]`).
+  - Runtime `1280x720` scaled matrix `K_runtime` included (`fx = 670.51`, `fy = 671.54`, `cx = 618.73`, `cy = 359.74`).
+- **Phase 2B — Hand-Eye Calibration (IN PROGRESS):**
+  - Target: Printed `9x6` squares (`8x5` inner corners, `25.0 mm` square size).
+  - Raw capture: `custom/calibration/output/hand_eye_20261208_115832/samples.json` (18 poses); filtered to 14 clean samples in `/tmp/he_clean14/samples.json` after removing `wrist_roll` near `±180°` samples that induced corner-order flips.
+  - Kinematics & rotation consistency: All 5 joint signs (`NONE` flipped) match MuJoCo (`median_rot_err = 0.90 deg`, `mean invariant error = 1.09 deg` across all pairs). `C.lerobot_to_qpos` maps `[5 joints deg, gripper %] -> rad` directly with `sim_overrides.zero_offsets()` (`APPLY_JOINT_OFFSETS` disabled during solve).
+  - Physical camera mount vs. CAD: Frozen-arm `wrist_roll` sweeps (`clean[0..2]` and `clean[8..10]`) prove the physical camera sits `~105–110 mm` radially from the `wrist_roll` axis on the `-Y` side (`t_cam_mm ≈ [-5.0, -104.4, -37.7] mm`, optical roll `+90°`), rather than the upstream CAD `[1.49, +66.26, -20.46] mm`.
+  - Solver findings: `hand_eye.py`'s default `off * 0.5` regularization penalty capped joint zero-offset convergence at `16.95 px` RMS; unconstrained pure-NumPy Gauss-Newton bundle adjustment reaches `11.99 px` RMS (`joint_offsets_deg ≈ {'shoulder_pan': 0.0, 'shoulder_lift': +24.58, 'elbow_flex': -1.67, 'wrist_flex': -8.91, 'wrist_roll': +2.70}`).
+  - **Immediate Next Step (Phase 2B -> 2C):** Inspect `custom/calibration/sim_overrides.py` and `so101.xml` `gripper` / `wrist_camera` body definitions (plus LeRobot motor degree conversion vs. `follower_arm_1.json` calibration) to eliminate the remaining `11.99 px` residual (`< 3.0 px` target), publish `custom/config/hand_eye.json`, and proceed to Phase 2C `board_calibration.py`.

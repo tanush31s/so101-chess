@@ -1,0 +1,634 @@
+"""Phase 3 / Deliverable 2 -- per-square occupancy + piece colour: empty / white / black (+ confidence).
+
+Calibration (two snapshots at the watch pose; no motion):
+  1. --calibrate-empty [--click-refine]   EMPTY board. Projection: FK, or a homography from the automatic 7x7 corners
+                                          (usually fails on the designer sheet's outlined squares -> clean fallback), or
+                                          from 4 clicked outer corners (--click-refine). Stores, per square, the
+                                          board-plane-rectified Lab patch (perspective-free), its gradient energy and the
+                                          light / dark square type, plus the projector state (H), the locked camera
+                                          controls and the joints -> custom/config/empty_board_baseline.json (+ .npz).
+  2. --calibrate-start                    STARTING position = labelled training data (ranks 1-2 white, 7-8 black, 3-6
+                                          empty; ~8 white + 8 black + 16 empty examples per square type per frame).
+                                          A Gaussian naive-Bayes model per square type (light / dark) is fitted, so the
+                                          hard cases (white on light, black on dark) get their own statistics.
+Use:
+  --test [--image f.png]                  classify one frame: ASCII board + confidences + overlay
+  --train-from DIR                        re-run both calibrations offline from a saved calibration directory
+
+Features (per square, on its 32 x 32 rectified patch, after a robust global brightness gain vs the baseline; every
+difference is shift-tolerant: a pixel is compared with the best-matching baseline pixel within +-SHIFT_PX, so a sheet
+that crept a couple of pixels does not turn grid lines / printed dots into "change").
+"core" = the full inner square at CORE_INSET (0.18, same as the projector's crop boxes), 100 % of its height: the
+camera looks forward from behind rank 8, so pieces on ranks 7-8 sit off-centre in their squares and a centred disc
+missed most of a black piece on a dark square (b8 / a7).
+  d_core, d_full      mean Lab difference (dE) vs the empty baseline in the core / the whole patch
+  frac_core           fraction of core pixels with dE > 10
+  d_grad              log ratio of gradient energy vs the baseline (piece outlines / shading)
+  dL_core             median L* change in the core (white piece: up on dark squares; black: down on light)
+  L_chg, C_chg        median L* and chroma of the changed pixels (piece colour itself, independent of the square)
+  p90_L_diff          90th percentile of (L_cur - L_base) in the core: specular rim highlights of a black piece are
+                      positive even on a black square, while a shadow on an empty square is negative everywhere
+  edge_frac           fraction of core pixels whose Sobel magnitude exceeds this square's baseline mean + 2 std
+                      (+ EDGE_FLOOR): sharp piece silhouettes vs the diffuse pawn shadows on d3 / e3 / f3
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import chess
+import cv2
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common_vision as cvn  # noqa: E402
+from common_vision import common  # noqa: E402
+from board_projector import BoardProjector, all_squares  # noqa: E402
+
+CLASSES = ("empty", "white", "black")
+FEATURES = ("d_core", "d_full", "frac_core", "d_grad", "dL_core", "L_chg", "C_chg", "p90_L_diff", "edge_frac")
+N = 32                 # rectified patch size (px)
+MARGIN = 0.06          # square fraction trimmed from each patch edge (grid lines / outlines)
+CORE_INSET = 0.18      # core = inner square, this fraction trimmed from each side (matches projector inset)
+SHIFT_PX = 2           # shift-tolerant differencing: each pixel is compared with the best baseline pixel within
+                       # +-SHIFT_PX rectified px (~+-4 image px at 720p): the paper sheet creeps ~2 px between
+                       # captures (measured: empty -> start frames), which otherwise lights up grid lines as "change"
+MARGIN_PAD = (1 - (N + 2 * SHIFT_PX) * (1 - 2 * MARGIN) / N) / 2      # same pixel pitch, SHIFT_PX px wider each side
+CLIP_U8 = 253          # a pixel with any BGR channel >= this is sensor-clipped: never used for the photometric fit
+                       # (NOT an L* threshold: with a raised gamma, unclipped light squares legitimately exceed L* 95)
+GAIN_BOUNDS = (0.65, 1.35)   # photometric gain limits; outside them the frame is NOT comparable with the baseline
+OFFSET_BOUND = 8.0     # |offset| limit (L* units)
+GATE_MARGIN = 1.3      # empty gate = 1.3 x the largest value seen on training empties of the same square type
+GATE_FEATURES = ("d_core", "frac_core", "edge_frac", "d_grad")   # colour AND edge/gradient similarity to the baseline
+GATE_FLOORS = {"d_core": 1.5, "frac_core": 0.02, "edge_frac": 0.03, "d_grad": 0.15}
+GATE_MAX_FRAC = 0.25   # a training-empty frac_core gate above this means that square type no longer matches its
+                       # baseline (light / clipping changed between captures): the gate is disabled for that type
+DRIFT_WARN_L = 4.0     # |median dL*| of training-empty squares above this -> warn about photometric drift
+EDGE_FLOOR = 4.0       # minimum Sobel-magnitude margin over the baseline (L* units) so sensor noise is not "edge"
+DE_TAU = 10.0          # dE threshold for a "changed" pixel
+TEMPERATURE = 3.0      # naive-Bayes features are correlated: soften the log-likelihoods
+SQUARES = all_squares()
+LIGHT = np.array([(f + r) % 2 == 0 for _, f, r in SQUARES])   # h1 light, a1 dark
+
+
+def start_labels() -> np.ndarray:
+    return labels_from_board(chess.Board())
+
+
+def labels_from_board(board: chess.Board) -> np.ndarray:
+    """64 class indices (python-chess square order) of a position."""
+    out = np.zeros(64, int)
+    for sq, pc in board.piece_map().items():
+        out[sq] = 1 if pc.color == chess.WHITE else 2
+    return out
+
+
+def _lab(patches_u8: np.ndarray) -> np.ndarray:
+    n = patches_u8.shape[1]
+    img = patches_u8.reshape(-1, n, 3).astype(np.float32) / 255.0
+    return cv2.cvtColor(img, cv2.COLOR_BGR2Lab).reshape(patches_u8.shape).astype(np.float32)
+
+
+def _grad_mag(L: np.ndarray) -> np.ndarray:
+    """Sobel magnitude of each (64, n, n) L patch (patches are stacked vertically; 3x3 bleed between them only
+    touches the outermost row, which no mask uses)."""
+    n = L.shape[1]
+    img = np.ascontiguousarray(L.reshape(-1, n), dtype=np.float32)
+    gx = cv2.Sobel(img, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(img, cv2.CV_32F, 0, 1, ksize=3)
+    return np.sqrt(gx * gx + gy * gy).reshape(L.shape)
+
+
+def _grad(L: np.ndarray) -> np.ndarray:
+    """Mean Sobel magnitude of each (64, n, n) L patch."""
+    return _grad_mag(L)[:, 2:-2, 2:-2].mean((1, 2))
+
+
+def _core_mask(n=N, margin=MARGIN, inset=CORE_INSET) -> np.ndarray:
+    """Full inner square (inset from every side), in rectified-patch pixels; the patch spans [margin, 1 - margin]."""
+    g = (np.arange(n) + 0.5) / n * (1 - 2 * margin) + margin          # square coordinate of each pixel, 0..1
+    inside = (g >= inset) & (g <= 1 - inset)
+    return inside[:, None] & inside[None, :]
+
+
+CORE = _core_mask()
+
+
+class CalibrationMismatch(RuntimeError):
+    """Start-position frames cannot be compared with the empty-board baseline (light / exposure changed)."""
+
+
+class SquareClassifier:
+    def __init__(self, base: dict | None = None, arrays: dict | None = None):
+        self.base = base or {}
+        self.arr = arrays or {}
+
+    # ------------------------------------------------------------------ persistence
+    @classmethod
+    def load(cls, path: Path = cvn.BASELINE_JSON) -> "SquareClassifier":
+        if not path.exists():
+            raise SystemExit(f"{common.rel(path)} missing: run square_classifier.py --calibrate-empty first")
+        base = json.loads(path.read_text())
+        npz = path.with_suffix(".npz")
+        arrays = dict(np.load(npz)) if npz.exists() else {}
+        return cls(base, arrays)
+
+    def save(self, path: Path = cvn.BASELINE_JSON):
+        path.write_text(json.dumps(self.base, indent=1))
+        np.savez_compressed(path.with_suffix(".npz"), **self.arr)
+        print(f"saved {common.rel(path)} (+ .npz)", flush=True)
+
+    def check_compatible(self):
+        """A baseline written by an older feature set cannot be used with this code: retrain from its frames."""
+        if (self.base.get("features") != list(FEATURES) or "base_lab_pad" not in self.arr
+                or ("empty_gate" in self.base and "features" not in self.base["empty_gate"])):
+            src = self.base.get("source") or "custom/vision/output/calib_<ts>"
+            raise SystemExit(f"empty_board_baseline was built with features {self.base.get('features')}; this code "
+                             f"uses {list(FEATURES)}.\nRetrain from the saved frames (no camera needed):\n"
+                             f"  python custom/vision/square_classifier.py --train-from {src}")
+
+    @property
+    def trained(self) -> bool:
+        return "model" in self.base
+
+    def projector(self, q6=None, size=None) -> BoardProjector:
+        """The calibration-time projector (incl. a refined H) at the CURRENT joints / frame size."""
+        return BoardProjector.from_dict(self.base["projector"], q6=q6, size=size)
+
+    # ------------------------------------------------------------------ features
+    def _patches(self, frame, projector, with_clip: bool = False):
+        raw = projector.rectify_all(frame, N, MARGIN)
+        lab = _lab(raw)
+        return (lab, (raw >= CLIP_U8).any(-1)) if with_clip else lab
+
+    def features(self, frame, projector, empty_hint=None) -> np.ndarray:
+        """(64, len(FEATURES)) feature matrix for one BGR frame."""
+        lab, clip = self._patches(frame, projector, with_clip=True)
+        gain, offset, raw = self.photometric(lab, empty_hint, clip)
+        lab = lab.copy()
+        lab[..., 0] = (lab[..., 0] - offset) / gain
+        base = self._aligned_base(lab)                                   # (64, n, n, 3) best baseline pixel per pixel
+        dE = np.sqrt(((lab - base) ** 2).sum(-1))                       # (64, n, n)
+        core = CORE[None]
+        d_core = (dE * core).sum((1, 2)) / core.sum()
+        d_full = dE.mean((1, 2))
+        frac_core = ((dE > DE_TAU) & core).sum((1, 2)) / core.sum()
+        d_grad = np.log((_grad(lab[..., 0]) + 1.0) / (self.arr["base_grad"] + 1.0))
+        dL_core = np.array([np.median((lab[i, ..., 0] - base[i, ..., 0])[CORE]) for i in range(64)])
+        L_chg, C_chg = np.zeros(64), np.zeros(64)
+        chroma = np.sqrt(lab[..., 1] ** 2 + lab[..., 2] ** 2)
+        for i in range(64):
+            m = dE[i] > DE_TAU
+            if m.sum() < 12:
+                m = CORE
+            L_chg[i] = np.median(lab[i, ..., 0][m])
+            C_chg[i] = np.median(chroma[i][m])
+        dL = lab[..., 0] - base[..., 0]
+        p90_L_diff = np.percentile(dL[:, CORE], 90, axis=1)
+        thr = self.arr["base_gmag_mean"] + np.maximum(2 * self.arr["base_gmag_std"], EDGE_FLOOR)
+        edge_frac = (_grad_mag(lab[..., 0])[:, CORE] > thr[:, None]).mean(1)
+        self.last_gain, self.last_offset, self.last_photometric_raw = gain, offset, raw
+        return np.column_stack([d_core, d_full, frac_core, d_grad, dL_core, L_chg, C_chg,
+                                p90_L_diff, edge_frac]).astype(np.float64)
+
+    def photometric(self, lab: np.ndarray, empty_hint=None, clip=None):
+        """L_cur ~= gain * L_base + offset, fitted on per-square medians of squares believed empty (else all squares,
+        with outlier rejection for pieces). Sensor-clipped pixels (any BGR >= CLIP_U8) in either image are excluded, and squares that are
+        mostly clipped are dropped, so highlight clipping cannot skew it. Light and dark squares give two well
+        separated clusters, so gain and offset are both determined. Returns (gain, offset, (raw_gain, raw_offset));
+        the applied values are clamped to GAIN_BOUNDS / +-OFFSET_BOUND."""
+        base_L = self.arr["base_lab"][..., 0].reshape(64, -1)
+        cur_L = lab[..., 0].reshape(64, -1)
+        base_clip = self.arr.get("base_clip")
+        base_clip = (np.zeros_like(base_L, bool) if base_clip is None else base_clip.reshape(64, -1))
+        cur_clip = np.zeros_like(cur_L, bool) if clip is None else np.asarray(clip).reshape(64, -1)
+        ok = ~base_clip & ~cur_clip
+        use = np.asarray(empty_hint, bool) if empty_hint is not None and np.sum(empty_hint) >= 8 else np.ones(64, bool)
+        use = use & (ok.mean(1) > 0.5)
+        if use.sum() < 6:
+            return 1.0, 0.0, (float("nan"), float("nan"))
+        x = np.array([np.median(base_L[i][ok[i]]) for i in np.where(use)[0]])
+        y = np.array([np.median(cur_L[i][ok[i]]) for i in np.where(use)[0]])
+        def fit(sel):
+            if sel.sum() < 4 or np.ptp(x[sel]) < 10:         # one cluster only: gain-only fit through the origin
+                return float(np.median(y[sel] / np.maximum(x[sel], 1.0))), 0.0
+            a_, b_ = np.polyfit(x[sel], y[sel], 1)
+            return float(a_), float(b_)
+        # least-trimmed squares, seeded with the robust median ratio: pieces can cover up to half of each square
+        # colour (start position, no empty hint), which breaks plain least squares + MAD rejection
+        a, b = float(np.median(y / np.maximum(x, 1.0))), 0.0
+        h = max(4, int(0.4 * len(x)))
+        for _ in range(5):
+            sel = np.zeros(len(x), bool)
+            sel[np.argsort(np.abs(y - (a * x + b)))[:h]] = True
+            a, b = fit(sel)
+        r = np.abs(y - (a * x + b))
+        sel = r <= max(3.0 * 1.4826 * np.median(r[np.argsort(r)[:h]]), 1.5)
+        a, b = fit(sel)
+        raw = (float(a), float(b))
+        return float(np.clip(a, *GAIN_BOUNDS)), float(np.clip(b, -OFFSET_BOUND, OFFSET_BOUND)), raw
+
+    def _aligned_base(self, lab: np.ndarray) -> np.ndarray:
+        """Per pixel, the baseline pixel within +-SHIFT_PX that is closest in Lab (shift-tolerant differencing)."""
+        pad = self.arr["base_lab_pad"].astype(np.float32)
+        best = None
+        best_d = None
+        for dy in range(2 * SHIFT_PX + 1):
+            for dx in range(2 * SHIFT_PX + 1):
+                cand = pad[:, dy:dy + N, dx:dx + N]
+                d = ((lab - cand) ** 2).sum(-1)
+                if best is None:
+                    best, best_d = cand.copy(), d
+                else:
+                    m = d < best_d
+                    best[m] = cand[m]
+                    best_d = np.where(m, d, best_d)
+        return best
+
+    # ------------------------------------------------------------------ calibration
+    def calibrate_empty(self, frames, projector: BoardProjector, locked: dict | None = None, source: str = ""):
+        med = np.median(np.stack(frames), 0).astype(np.uint8)
+        lab, base_clip = self._patches(med, projector, with_clip=True)
+        lab_pad = _lab(projector.rectify_all(med, N + 2 * SHIFT_PX, MARGIN_PAD))
+        L_sq = np.median(lab[..., 0].reshape(64, -1), 1)
+        light_ok = float(np.mean(L_sq[LIGHT])) > float(np.mean(L_sq[~LIGHT]))
+        mis = [SQUARES[i][0] for i in range(64)
+               if (LIGHT[i] and L_sq[i] < np.median(L_sq[~LIGHT])) or (not LIGHT[i] and L_sq[i] > np.median(L_sq[LIGHT]))]
+        if not light_ok or mis:
+            print(f"WARNING: square brightness does not follow the light/dark pattern ({mis[:8]}): check the "
+                  f"projection / orientation", flush=True)
+        gm = _grad_mag(lab[..., 0])[:, CORE]                                   # (64, n_core)
+        self.arr = {"base_lab": lab.astype(np.float32), "base_grad": _grad(lab[..., 0]).astype(np.float32),
+                    "base_gmag_mean": gm.mean(1).astype(np.float32), "base_gmag_std": gm.std(1).astype(np.float32),
+                    "base_lab_pad": lab_pad.astype(np.float32), "base_clip": base_clip}
+        self.base = {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "source": source,
+                     "size": list(projector.size), "projector": projector.to_dict(), "camera_controls": locked or {},
+                     "patch": {"n": N, "margin": MARGIN, "core_inset": CORE_INSET, "de_tau": DE_TAU, "edge_floor": EDGE_FLOOR, "shift_px": SHIFT_PX},
+                     "square_type": {SQUARES[i][0]: ("light" if LIGHT[i] else "dark") for i in range(64)},
+                     "square_L": {SQUARES[i][0]: round(float(L_sq[i]), 2) for i in range(64)},
+                     "light_dark_check": {"ok": bool(light_ok and not mis), "mismatched": mis},
+                     "features": list(FEATURES), "classes": list(CLASSES)}
+        self.arr["empty_feats"] = np.stack([self.features(f, projector) for f in frames])     # (k, 64, F)
+        print(f"empty baseline: {len(frames)} frames, light L {np.mean(L_sq[LIGHT]):.1f} / dark L "
+              f"{np.mean(L_sq[~LIGHT]):.1f}, projection {'refined: ' + str(projector.refine_source) if projector.h_valid() else 'FK'}",
+              flush=True)
+
+    def calibrate_start(self, frames, projector: BoardProjector, board: chess.Board | None = None):
+        """Train on frames of a KNOWN position (default: the starting position)."""
+        y = labels_from_board(board or chess.Board())
+        empty_hint = y == 0
+        Xs = []
+        for f in frames:
+            Xs.append(self.features(f, projector, empty_hint))
+            a, b = self.last_photometric_raw
+            if not (GAIN_BOUNDS[0] <= a <= GAIN_BOUNDS[1]) or abs(b) > OFFSET_BOUND:
+                raise CalibrationMismatch(
+                    f"these frames are not photometrically comparable with the empty-board baseline: "
+                    f"L*_now = {a:.2f} x L*_baseline {b:+.1f} (allowed gain {GAIN_BOUNDS}, |offset| <= {OFFSET_BOUND}).\n"
+                    f"The lighting or exposure changed between --calibrate-empty and --calibrate-start. Keep the "
+                    f"light and camera.yaml exposure fixed and re-run BOTH --calibrate-empty and --calibrate-start.")
+        self.arr["start_feats"] = np.stack(Xs)
+        self.arr["start_labels"] = y
+        self.fit()
+        acc = np.mean([np.mean(self.predict_proba(X).argmax(1) == y) for X in Xs])
+        loo = []
+        for k in range(len(Xs)):          # leave-one-frame-out (frames are correlated: optimistic but catches bugs)
+            m, _ = self._robust_fit([X for j, X in enumerate(Xs) if j != k], y)
+            loo.append(np.mean(self._proba(m, Xs[k]).argmax(1) == y))
+        excl = self.base.get("excluded_from_training", {})
+        pred = self.predict_proba(Xs[-1]).argmax(1)
+        wrong = {SQUARES[i][0]: f"{CLASSES[y[i]]}->{CLASSES[pred[i]]}" for i in np.where(pred != y)[0]}
+        self.base["training"] = {"frames": len(frames), "resubstitution_acc": round(float(acc), 4),
+                                 "leave_one_frame_out_acc": round(float(np.mean(loo)), 4) if loo else None,
+                                 "misread_last_frame": wrong, "excluded_from_training": excl,
+                                 "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+        print(f"trained on {len(frames)} start-position frames: accuracy {acc * 100:.1f}% "
+              f"({int(round(acc * 64))}/64; leave-one-frame-out {np.mean(loo) * 100:.1f}%)", flush=True)
+        if wrong:
+            print(f"  misread: {wrong}", flush=True)
+        gate = self.base.get("empty_gate", {})
+        for tname in ("light", "dark"):
+            g = gate.get(tname, {})
+            thr = ", ".join(f"{k} <= {v:.3f}" for k, v in g.get("thresholds", {}).items())
+            state = "ON " if g.get("enabled") else "OFF (training empties do not match the baseline)"
+            print(f"  empty gate {tname:5s} {state}: {thr}"
+                  + (f"; pieces under it: {g['pieces_under_gate']}" if g.get("pieces_under_gate") else ""), flush=True)
+            if abs(g.get("empty_dL_median", 0)) > DRIFT_WARN_L:
+                print(f"  WARNING: empty {tname} squares are {g['empty_dL_median']:+.1f} L* vs the empty-board frames: "
+                      f"the light / clipping changed between the two captures (lower exposure or gain so light squares "
+                      f"stay below clipping, keep the light fixed, recapture both)", flush=True)
+        if excl:
+            print(f"  NOT VISIBLE, left out of training: {excl}. These pieces cannot be told from their square in "
+                  f"this light (more light / a higher exposure usually fixes it).", flush=True)
+
+    # ------------------------------------------------------------------ model
+    def _fit_model(self, Xs, y, exclude=None):
+        """Gaussian naive Bayes per square type. exclude: squares left out of training (see _robust_fit)."""
+        keep = np.ones(64, bool) if exclude is None else ~np.asarray(exclude, bool)
+        X = np.concatenate([x[keep] for x in Xs])
+        Y = np.tile(y[keep], len(Xs))
+        T = np.tile(LIGHT[keep], len(Xs))
+        if "empty_feats" in self.arr:                      # the empty-board frames are extra 'empty' examples
+            E = self.arr["empty_feats"].reshape(-1, len(FEATURES))
+            X = np.concatenate([X, E])
+            Y = np.concatenate([Y, np.zeros(len(E), int)])
+            T = np.concatenate([T, np.tile(LIGHT, len(self.arr["empty_feats"]))])
+        pooled = X.std(0) + 1e-6
+        model = {}
+        for t, tname in ((True, "light"), (False, "dark")):
+            model[tname] = {}
+            for c, cname in enumerate(CLASSES):
+                Xc = X[(T == t) & (Y == c)]
+                if len(Xc) == 0:
+                    Xc = X[Y == c]
+                mu = Xc.mean(0)
+                var = np.maximum(Xc.var(0), (0.15 * pooled) ** 2) + 1e-6
+                model[tname][cname] = {"mu": mu.tolist(), "var": var.tolist(), "n": int(len(Xc))}
+        return model
+
+    def _robust_fit(self, Xs, y, iters: int = 2):
+        """Fit, then drop squares whose OWN label the model finds implausible (mean posterior < 0.5 across frames)
+        and refit. A piece that is invisible in this lighting (matte black on a black square) would otherwise
+        drag its class model onto empty-looking squares and turn real empties into false pieces."""
+        exclude = np.zeros(64, bool)
+        model = self._fit_model(Xs, y)
+        for _ in range(iters):
+            p_true = np.mean([self._proba(model, X)[np.arange(64), y] for X in Xs], axis=0)
+            new = (p_true < 0.5) & (y != 0)       # empty squares (ranks 3-6) anchor the empty class: never dropped
+            if not (new & ~exclude).any():
+                break
+            exclude |= new
+            model = self._fit_model(Xs, y, exclude)
+        return model, exclude
+
+    def _fit_gate(self, Xs, y) -> dict:
+        idx = {f: FEATURES.index(f) for f in GATE_FEATURES + ("dL_core",)}
+        Xs = np.stack(Xs)                                          # (k, 64, F)
+        gate = {"features": list(GATE_FEATURES), "margin": GATE_MARGIN}
+        for t, tname in ((True, "light"), (False, "dark")):
+            E = [Xs[:, (y == 0) & (LIGHT == t)].reshape(-1, len(FEATURES))]
+            if "empty_feats" in self.arr:
+                E.append(self.arr["empty_feats"][:, LIGHT == t].reshape(-1, len(FEATURES)))
+            E = np.concatenate(E)
+            thr = {}
+            for f in GATE_FEATURES:
+                m = float(E[:, idx[f]].max())
+                thr[f] = max(m * GATE_MARGIN if m > 0 else m + abs(m) * (GATE_MARGIN - 1), m + 1e-6, GATE_FLOORS[f])
+            drift = float(np.median(Xs[:, (y == 0) & (LIGHT == t), idx["dL_core"]]))
+            enabled = thr["frac_core"] <= GATE_MAX_FRAC
+            occ = (y != 0) & (LIGHT == t)
+            under = np.ones(Xs[:, occ].shape[:2], bool)
+            for f in GATE_FEATURES:
+                under &= Xs[:, occ, idx[f]] <= thr[f]
+            gate[tname] = {"enabled": bool(enabled), "thresholds": thr, "empty_dL_median": round(drift, 2),
+                           "pieces_under_gate": sorted({SQUARES[i][0] for i in np.where(occ)[0][under.any(0)]})}
+        return gate
+
+    def gate_mask(self, X) -> np.ndarray:
+        """Squares whose features match their empty baseline (see _fit_gate)."""
+        gate = self.base.get("empty_gate") or {}
+        out = np.zeros(64, bool)
+        for t, tname in ((True, "light"), (False, "dark")):
+            g = gate.get(tname)
+            if not g or not g.get("enabled"):
+                continue
+            m = LIGHT == t
+            for f, thr in g["thresholds"].items():
+                m = m & (X[:, FEATURES.index(f)] <= thr)
+            out |= m
+        return out
+
+    def fit(self):
+        Xs = list(self.arr["start_feats"])
+        y = self.arr["start_labels"]
+        self.base["model"], excl = self._robust_fit(Xs, y)
+        self.base["excluded_from_training"] = {SQUARES[i][0]: CLASSES[y[i]] for i in np.where(excl)[0]}
+        # empty gate: a square whose patch matches its baseline in colour (d_core, frac_core) AND in structure
+        # (edge_frac, d_grad) is EMPTY, whatever the naive-Bayes model says. Thresholds per square type (light / dark)
+        # from that type's training empties (start-frame ranks 3-6 + the empty-board frames) x GATE_MARGIN.
+        self.base["empty_gate"] = self._fit_gate(Xs, y)
+
+    @staticmethod
+    def _loglik(model, X):
+        ll = np.zeros((64, 3))
+        for i in range(64):
+            m = model["light" if LIGHT[i] else "dark"]
+            for c, cname in enumerate(CLASSES):
+                mu, var = np.array(m[cname]["mu"]), np.array(m[cname]["var"])
+                ll[i, c] = -0.5 * (((X[i] - mu) ** 2) / var + np.log(2 * np.pi * var)).sum()
+        return ll
+
+    def _proba(self, model, X):
+        ll = self._loglik(model, X) / TEMPERATURE
+        ll -= ll.max(1, keepdims=True)
+        p = np.exp(ll)
+        return p / p.sum(1, keepdims=True)
+
+    def predict_proba(self, X):
+        return self._proba(self.base["model"], X)
+
+    def classify(self, frame, projector, empty_hint=None) -> dict:
+        """-> {probs (64, 3), states [64], conf [64], outlier [64], per_square {sq: {...}}, gain}"""
+        if not self.trained:
+            raise SystemExit("classifier not trained: run --calibrate-start")
+        self.check_compatible()
+        X = self.features(frame, projector, empty_hint)
+        p = self.predict_proba(X)
+        gated = self.gate_mask(X)
+        if gated.any():
+            p = p.copy()
+            p[gated] = [0.98, 0.01, 0.01]
+        # far from every class (e.g. a hand): normalised distance to the best class
+        ll = self._loglik(self.base["model"], X)
+        outlier = (-ll.max(1) / len(FEATURES)) > 12.0
+        states = [CLASSES[k] for k in p.argmax(1)]
+        conf = p.max(1)
+        per = {SQUARES[i][0]: {"state": states[i], "p": np.round(p[i], 3).tolist(), "conf": round(float(conf[i]), 3),
+                               "outlier": bool(outlier[i]), "empty_gate": bool(gated[i])} for i in range(64)}
+        a, b = self.last_photometric_raw
+        return {"probs": p, "states": states, "conf": conf, "outlier": outlier, "per_square": per,
+                "features": X, "gain": self.last_gain, "offset": self.last_offset,
+                "photometric_ok": bool(GAIN_BOUNDS[0] <= a <= GAIN_BOUNDS[1] and abs(b) <= OFFSET_BOUND),
+                "photometric_raw": [round(a, 3), round(b, 2)]}
+
+
+# --------------------------------------------------------------------------- display
+def ascii_board(states, conf=None, orientation="white") -> str:
+    sym = {"empty": ".", "white": "W", "black": "B"}
+    ranks = range(8, 0, -1) if orientation == "white" else range(1, 9)
+    files = range(8) if orientation == "white" else range(7, -1, -1)
+    lines = []
+    for r in ranks:
+        row = []
+        for f in files:
+            i = (r - 1) * 8 + f
+            s = sym[states[i]]
+            if conf is not None and conf[i] < 0.6:
+                s = s.lower() if s != "." else "?"
+            row.append(s)
+        lines.append(f"{r} " + " ".join(row))
+    lines.append("  " + " ".join("abcdefgh"[f] for f in files))
+    return "\n".join(lines)
+
+
+def draw_states(frame, projector, res, extra: str = "") -> np.ndarray:
+    vis = projector.draw(frame, labels=False, show_fk=False)
+    cent = projector.square_centres_px()
+    fs = vis.shape[1] / 1920
+    for i, (name, _, _) in enumerate(SQUARES):
+        c = cent[name]
+        st, cf = res["states"][i], float(res["conf"][i])
+        rad = int(18 * fs) + 4
+        col = {"empty": (128, 128, 128), "white": (255, 255, 255), "black": (30, 30, 30)}[st]
+        if st != "empty":
+            cv2.circle(vis, (int(c[0]), int(c[1])), rad, col, -1, cv2.LINE_AA)
+        ring = (0, 220, 0) if cf >= 0.8 else (0, 200, 255) if cf >= 0.6 else (0, 0, 255)
+        cv2.circle(vis, (int(c[0]), int(c[1])), rad, ring, 2, cv2.LINE_AA)
+        cv2.putText(vis, f"{cf:.2f}", (int(c[0] - 16 * fs), int(c[1] + rad + 14 * fs)), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.45 * fs + 0.15, ring, 1, cv2.LINE_AA)
+    if extra:
+        cv2.putText(vis, extra, (12, vis.shape[0] - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.7 * fs + 0.2, (0, 255, 255), 2, cv2.LINE_AA)
+    return vis
+
+
+# --------------------------------------------------------------------------- CLI
+def _projector_for_calibration(frame, q6, size, click_refine: bool) -> BoardProjector:
+    proj = BoardProjector(q6=q6, size=size)
+    if not proj.refine_with_corners(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)):
+        if click_refine:
+            proj.click_refine(frame)
+        else:
+            print("using FK projection (crops may be off by up to ~8 px); pass --click-refine to click the 4 outer corners",
+                  flush=True)
+    return proj
+
+
+def cmd_calibrate_empty(args):
+    size = cvn.parse_size(args.res)
+    q6, qsrc = cvn.get_joints(args.no_serial)
+    print(f"joints ({qsrc}): {np.round(q6, 2).tolist()}", flush=True)
+    cap, locked = cvn.open_vision_camera(size)
+    try:
+        input("EMPTY the board completely (no pieces, no hands), then press Enter... ")
+        med, frames = cvn.average_frames(cap, args.frames)
+    finally:
+        cap.release()
+    od = cvn.out_dir("calib")
+    for k, f in enumerate(frames):
+        cv2.imwrite(str(od / f"empty_{k:02d}.png"), f)
+    proj = _projector_for_calibration(med, q6, size, args.click_refine)
+    clf = SquareClassifier()
+    clf.calibrate_empty(frames, proj, locked, source=common.rel(od))
+    (od / "meta.json").write_text(json.dumps({"projector": proj.to_dict(), "camera_controls": locked,
+                                              "joints_source": qsrc}, indent=2))
+    cv2.imwrite(str(od / "projection.jpg"), proj.draw(med))
+    clf.save()
+    print(f"frames + overlay in {common.rel(od)}; next: --calibrate-start", flush=True)
+
+
+def cmd_calibrate_start(args):
+    clf = SquareClassifier.load()
+    size = tuple(clf.base["size"])
+    q6, qsrc = cvn.get_joints(args.no_serial)
+    proj = clf.projector(q6=q6, size=size)
+    if clf.base["projector"].get("H") is not None and not proj.h_valid():
+        print("WARNING: the arm moved since --calibrate-empty: redo --calibrate-empty at this pose", flush=True)
+    cap, _ = cvn.open_vision_camera(size, clf.base.get("camera_controls") or None)
+    try:
+        input("Set up the STANDARD STARTING POSITION (white on ranks 1-2), hands away, then press Enter... ")
+        _, frames = cvn.average_frames(cap, args.frames)
+    finally:
+        cap.release()
+    od = Path(clf.base.get("source") or cvn.out_dir("calib"))
+    od = common.REPO / od if not od.is_absolute() else od
+    od.mkdir(parents=True, exist_ok=True)
+    for k, f in enumerate(frames):
+        cv2.imwrite(str(od / f"start_{k:02d}.png"), f)
+    try:
+        clf.calibrate_start(frames, proj)
+    except CalibrationMismatch as e:
+        raise SystemExit(f"NOT SAVED: {e}\n(frames kept in {common.rel(od)})")
+    res = clf.classify(frames[-1], proj, empty_hint=start_labels() == 0)
+    print(ascii_board(res["states"], res["conf"], "white"))
+    cv2.imwrite(str(od / "start_classified.jpg"), draw_states(frames[-1], proj, res, "start position"))
+    clf.save()
+
+
+def cmd_test(args):
+    clf = SquareClassifier.load()
+    if args.image:
+        frame = cv2.imread(args.image)
+        q6 = None
+    else:
+        q6, _ = cvn.get_joints(args.no_serial)
+        cap, _ = cvn.open_vision_camera(tuple(clf.base["size"]), clf.base.get("camera_controls") or None)
+        try:
+            frame, _ = cvn.average_frames(cap, 3)
+        finally:
+            cap.release()
+    proj = clf.projector(q6=q6, size=(frame.shape[1], frame.shape[0]))
+    res = clf.classify(frame, proj)
+    print(ascii_board(res["states"], res["conf"], "white"))
+    low = [n for n, d in res["per_square"].items() if d["conf"] < 0.6]
+    print(f"photometric fit L*_now = {res['photometric_raw'][0]:.3f} x L*_base {res['photometric_raw'][1]:+.2f}"
+          f" (applied gain {res['gain']:.3f}, offset {res['offset']:+.2f}); low-confidence squares: {low or 'none'}")
+    if not res["photometric_ok"]:
+        print("WARNING: lighting / exposure differs from the empty-board baseline beyond the allowed range: "
+              "results are unreliable; recalibrate (--calibrate-empty, then --calibrate-start)")
+    gated = [n for n, d in res["per_square"].items() if d["empty_gate"]]
+    print(f"{len(gated)} squares matched their empty baseline (empty gate)")
+    od = cvn.out_dir("classify")
+    cv2.imwrite(str(od / "frame.png"), frame)
+    cv2.imwrite(str(od / "classified.jpg"), draw_states(frame, proj, res))
+    (od / "result.json").write_text(json.dumps(res["per_square"], indent=1))
+    print(f"overlay: {common.rel(od / 'classified.jpg')}")
+
+
+def cmd_train_from(args):
+    d = Path(args.train_from)
+    meta = json.loads((d / "meta.json").read_text())
+    empty = [cv2.imread(str(p)) for p in sorted(d.glob("empty_*.png"))]
+    start = [cv2.imread(str(p)) for p in sorted(d.glob("start_*.png"))]
+    if not empty:
+        raise SystemExit(f"no empty_*.png in {d}")
+    proj = BoardProjector.from_dict(meta["projector"], size=(empty[0].shape[1], empty[0].shape[0]))
+    clf = SquareClassifier()
+    clf.calibrate_empty(empty, proj, meta.get("camera_controls"), source=common.rel(d))
+    if start:
+        try:
+            clf.calibrate_start(start, proj)
+        except CalibrationMismatch as e:
+            raise SystemExit(f"NOT SAVED: {e}")
+    clf.save()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--calibrate-empty", action="store_true")
+    g.add_argument("--calibrate-start", action="store_true")
+    g.add_argument("--test", action="store_true")
+    g.add_argument("--train-from", metavar="DIR")
+    ap.add_argument("--click-refine", action="store_true", help="with --calibrate-empty: click the 4 outer corners "
+                                                                 "if the 7x7 auto-detection fails")
+    ap.add_argument("--image", help="with --test: classify a saved frame")
+    ap.add_argument("--res", help="WxH (default runtime 1280x720)")
+    ap.add_argument("--frames", type=int, default=5)
+    ap.add_argument("--no-serial", action="store_true", help="never read the follower; use watch_pose.json")
+    args = ap.parse_args()
+    if args.calibrate_empty:
+        cmd_calibrate_empty(args)
+    elif args.calibrate_start:
+        cmd_calibrate_start(args)
+    elif args.test:
+        cmd_test(args)
+    else:
+        cmd_train_from(args)
+
+
+if __name__ == "__main__":
+    main()

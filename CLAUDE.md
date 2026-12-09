@@ -82,3 +82,22 @@
   - Physical camera mount vs. CAD: Frozen-arm `wrist_roll` sweeps (`clean[0..2]` and `clean[8..10]`) prove the physical camera sits `~105–110 mm` radially from the `wrist_roll` axis on the `-Y` side (`t_cam_mm ≈ [-5.0, -104.4, -37.7] mm`, optical roll `+90°`), rather than the upstream CAD `[1.49, +66.26, -20.46] mm`.
   - Solver findings: `hand_eye.py`'s default `off * 0.5` regularization penalty capped joint zero-offset convergence at `16.95 px` RMS; unconstrained pure-NumPy Gauss-Newton bundle adjustment reaches `11.99 px` RMS (`joint_offsets_deg ≈ {'shoulder_pan': 0.0, 'shoulder_lift': +24.58, 'elbow_flex': -1.67, 'wrist_flex': -8.91, 'wrist_roll': +2.70}`).
   - **Immediate Next Step (Phase 2B -> 2C):** Inspect `custom/calibration/sim_overrides.py` and `so101.xml` `gripper` / `wrist_camera` body definitions (plus LeRobot motor degree conversion vs. `follower_arm_1.json` calibration) to eliminate the remaining `11.99 px` residual (`< 3.0 px` target), publish `custom/config/hand_eye.json`, and proceed to Phase 2C `board_calibration.py`.
+
+---
+
+## State Update — 2026-12-09 (62/64 Vision Milestone -> 30mm Floor Board & Robust Game Tracking)
+
+### Completed Since Last Update
+- Locked UVC camera controls (`exposure_time_absolute: 210`, `gain: 8`, `gamma: 135`, `backlight_compensation: 0`, `white_balance_temperature: 4600`) in `custom/config/camera.yaml` and `custom/vision/common_vision.py`, eliminating the 2.45x scene-dependent brightness jump.
+- Updated `custom/vision/square_classifier.py`: filtered only true uint8 sensor clipping (`>= 253`), widened `GAIN_BOUNDS` to `(0.65, 1.35)`, and upgraded the empty gate with per-color thresholds, `edge_frac`/`d_grad` checks, and self-disabling logic (`56/64 -> 62/64`; only `a7` and `b8` black-on-black corners remained low-contrast).
+- Generated press-ready 300 DPI A3 board PDFs (`custom/config/chessboard_30mm_A3.pdf` light tan `#AF825A` + cream `#EEE8DC`, and `custom/config/chessboard_30mm_dark_A3.pdf` walnut `#7A5233` + cream) with exact `30.00 mm` squares (`240.00 mm` 8x8 grid) and `100.0 mm` calibration ruler bar.
+
+### Active Hardware & Board Transition Plan (Today's Scope)
+- **Board Setup:** Mount the **light tan/cream 30 mm A3 board (`chessboard_30mm_A3.pdf`) flat on the floor (`z ≈ 0.0 mm`)** within SO101 reach (`~120–360 mm` in front of base), taped flat at all 4 corners.
+- **Calibration Reuse:** Camera intrinsics (`camera.yaml`) and `hand_eye.json` remain valid (do NOT reprint Phase 2C ChArUco target). Only update `square_size_mm: 30.0`, re-anchor `board_poses.json` / 4-corner projection for the floor board, and run `--calibrate-empty --click-refine` + `--calibrate-start` to achieve 64/64.
+
+### Next Milestones (Today's Focus — Vision & State Tracking Only)
+1. **Board Recalibration (30mm Floor Sheet):** Update config to `30.0 mm` squares at floor height `z ≈ 0 mm` and verify 64/64 classification + live `game_state_tracker.py`.
+2. **Two-Tier Ambiguity & Illegal-Position Recovery (`GameStateTracker`):**
+   - *Tier 1 (Logical / Stockfish Filtering):* Resolve borderline or illegal states by checking candidate `board.legal_moves` (and Stockfish move plausibility) from the last confirmed legal FEN.
+   - *Tier 2 (Double-Angle Verification):* Only when Tier 1 remains ambiguous/illegal, move arm to a secondary oblique `verify_pose`, re-read disputed squares, and keep the higher-confidence classification before returning to `watch_pose`.

@@ -101,3 +101,17 @@
 2. **Two-Tier Ambiguity & Illegal-Position Recovery (`GameStateTracker`):**
    - *Tier 1 (Logical / Stockfish Filtering):* Resolve borderline or illegal states by checking candidate `board.legal_moves` (and Stockfish move plausibility) from the last confirmed legal FEN.
    - *Tier 2 (Double-Angle Verification):* Only when Tier 1 remains ambiguous/illegal, move arm to a secondary oblique `verify_pose`, re-read disputed squares, and keep the higher-confidence classification before returning to `watch_pose`.
+
+---
+
+## Audited Plan — 2026-12-09 (30mm Floor Board + Hardened Two-Tier Recovery)
+
+### Stage 1: 30.0 mm Floor Board (z = 0.0 mm, Camera Only)
+- Archive toy-board configs (`board_poses.json`, `watch_pose.json`, `empty_board_baseline.*`) to `custom/config/archive_toy24mm/`.
+- Set `square_size_mm: 30.0` and `board_height_mm: 0.0` in `custom/config/board.yaml`; update `board_calibration.py` and `board_projector.py` to read `square_size_mm` directly from `board.yaml` instead of `C.SQUARE` (28.0) so `scale_rank`/`scale_file` fit near `1.000 +/- 0.02`.
+- Add `custom/config/poses.yaml` (`watch_pose`, `verify_pose`, `motion` with `tol_deg: 1.0`, `return_tol_deg: 1.0`, `max_joint_delta_deg: 75.0`) + `load_pose`/`save_pose` in `common_vision.py`.
+- Add `--save-watch-pose` and joint-limit margin warnings to `board_calibration.py`, plus pre-flight checks in `square_classifier.py --calibrate-empty` (81 corners >= 15 px inside 720p, cream clipping < 1% at >= 253, median square edge >= 40 px).
+
+### Stage 2: Hardened Two-Tier Recovery (`game_state_tracker.py`)
+- **Tier 1 (Pure Logic):** Score ALL `board.legal_moves` before masked rescoring (no premature K=8 truncation); allow `max_suspect <= 2` untouched squares; auto-accept when `P(best) >= 0.97`, margin `>= 3.0 nats` over runner-up and no-move, and changed squares `p >= 0.5`; optional `--engine-prior` capped at 1.5 nats within 3 nats.
+- **Tier 2 (Second View):** Ship `verify_manual` first (`arm_motion` unimported unless `--allow-motion` + typed `MOVE`). Gate oblique `verify_pose` overrides behind legal-move validation so diagonal piece projection cannot create ghost pieces. In `PoseMover`, validate live `Present_Position` before every move, use unidirectional `+5 deg` approach ramp with `1.0 deg` return tolerance (`h_valid()`), and stop/hold immediately without blocking `input()` on Ctrl-C/error.

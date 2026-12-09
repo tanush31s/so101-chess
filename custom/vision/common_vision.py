@@ -22,10 +22,18 @@ sys.path.insert(0, str(VISION.parent / "calibration"))
 import common  # noqa: E402  (loads .env, puts upstream + custom on sys.path)
 
 OUT = VISION / "output"
-WATCH_POSE_JSON = common.CONFIG / "watch_pose.json"
+WATCH_POSE_JSON = common.CONFIG / "watch_pose.json"          # legacy (archived toy board)
+POSES_YAML = common.CONFIG / "poses.yaml"
 BOARD_POSES_JSON = common.CONFIG / "board_poses.json"
 BASELINE_JSON = common.CONFIG / "empty_board_baseline.json"
 BASELINE_NPZ = common.CONFIG / "empty_board_baseline.npz"
+
+
+def baseline_path(pose: str = "watch_pose") -> Path:
+    """watch_pose keeps the default empty_board_baseline.json; other poses get empty_board_baseline_<pose>.json."""
+    return BASELINE_JSON if pose in (None, "", "watch_pose") else common.CONFIG / f"empty_board_baseline_{pose}.json"
+
+
 DEFAULT_SIZE = tuple(common.camera_cfg().get("runtime_resolution", (1280, 720)))
 
 
@@ -43,19 +51,61 @@ def parse_size(s: str | None):
 
 
 # --------------------------------------------------------------------------- joints
+POSES_HEADER = """# Arm poses for board vision (custom/vision). Joint order: shoulder_pan, shoulder_lift, elbow_flex, wrist_flex,
+# wrist_roll (deg, LeRobot use_degrees) + gripper (%). Written by board_calibration.py --save-watch-pose and
+# square_classifier.py / board_projector.py --save-pose NAME (read-only joint read). Motion between watch_pose and
+# verify_pose happens ONLY in game_state_tracker.py --allow-motion after a typed MOVE confirmation (arm_motion.py).
+"""
+DEFAULT_MOTION = {"max_speed_dps": 30.0, "settle_s": 0.8, "tol_deg": 1.0, "return_tol_deg": 1.0,
+                  "max_joint_delta_deg": 75.0}
+
+
+def load_poses() -> dict:
+    import yaml
+    if not POSES_YAML.exists():
+        return {}
+    return yaml.safe_load(POSES_YAML.read_text()) or {}
+
+
+def load_pose(name: str = "watch_pose", required: bool = True) -> dict | None:
+    """{joints: [6], source, time} from custom/config/poses.yaml. watch_pose falls back to the legacy
+    custom/config/watch_pose.json only when poses.yaml does not exist."""
+    if not POSES_YAML.exists():
+        if name == "watch_pose" and WATCH_POSE_JSON.exists():
+            print(f"WARNING: {common.rel(POSES_YAML)} missing; using legacy {common.rel(WATCH_POSE_JSON)}", flush=True)
+            return json.loads(WATCH_POSE_JSON.read_text())
+    else:
+        entry = load_poses().get(name) or {}
+        if entry.get("joints") is not None:
+            if len(entry["joints"]) != 6:
+                raise SystemExit(f"{common.rel(POSES_YAML)}:{name}.joints must have 6 values")
+            return entry
+    if required:
+        hint = ("custom/calibration/board_calibration.py --save-watch-pose" if name == "watch_pose" else
+                f"custom/vision/board_projector.py --pose {name} --save-pose")
+        raise SystemExit(f"no '{name}' joints in {common.rel(POSES_YAML)}: pose the arm and run {hint}")
+    return None
+
+
+def save_pose(name: str, q6, source: str) -> dict:
+    import yaml
+    doc = load_poses()
+    doc.setdefault("watch_pose", {"joints": None})
+    doc.setdefault("verify_pose", {"joints": None})
+    doc["motion"] = {**DEFAULT_MOTION, **(doc.get("motion") or {})}
+    doc[name] = {"joints": [round(float(v), 3) for v in q6], "source": source,
+                 "time": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    POSES_YAML.write_text(POSES_HEADER + yaml.safe_dump(doc, sort_keys=False, default_flow_style=None))
+    print(f"saved {name} = {doc[name]['joints']} -> {common.rel(POSES_YAML)}", flush=True)
+    return doc[name]
+
+
+def motion_cfg() -> dict:
+    return {**DEFAULT_MOTION, **(load_poses().get("motion") or {})}
+
+
 def load_watch_pose() -> dict:
-    """custom/config/watch_pose.json; created on first use from the newest Phase 2C capture (whole board in view)."""
-    if WATCH_POSE_JSON.exists():
-        return json.loads(WATCH_POSE_JSON.read_text())
-    caps = sorted(common.OUTPUT.glob("board_*/capture.json"))
-    if not caps:
-        raise SystemExit("no watch pose: custom/config/watch_pose.json missing and no Phase 2C capture.json found")
-    joints = json.loads(caps[-1].read_text())["joints"]
-    doc = {"joints": [float(v) for v in joints], "source": common.rel(caps[-1]),
-           "note": "Phase 2C capture pose (whole board in the wrist view)", "created": time.strftime("%Y-%m-%d %H:%M:%S")}
-    WATCH_POSE_JSON.write_text(json.dumps(doc, indent=2))
-    print(f"created {common.rel(WATCH_POSE_JSON)} from {doc['source']}", flush=True)
-    return doc
+    return load_pose("watch_pose")
 
 
 def read_joints_readonly() -> np.ndarray:
@@ -64,20 +114,24 @@ def read_joints_readonly() -> np.ndarray:
     return board_calibration.read_follower_joints()
 
 
-def get_joints(no_serial: bool = False) -> tuple[np.ndarray, str]:
+def get_joints(no_serial: bool = False, pose: str = "watch_pose") -> tuple[np.ndarray, str]:
     """Joints read ONCE at startup (the arm is posed with torque on and the port is free); falls back to the saved
-    watch pose. Returns (q6, source)."""
-    watch = np.asarray(load_watch_pose()["joints"], float)
+    pose in poses.yaml. Returns (q6, source)."""
+    saved = load_pose(pose, required=no_serial)
+    ref = None if saved is None else np.asarray(saved["joints"], float)
     if no_serial:
-        return watch, "watch_pose.json"
+        return ref, f"poses.yaml:{pose}"
     try:
         q = read_joints_readonly()
     except Exception as e:  # port busy / unplugged
-        print(f"WARNING: joint read failed ({type(e).__name__}: {e}); using {common.rel(WATCH_POSE_JSON)}", flush=True)
-        return watch, "watch_pose.json (fallback)"
-    d = np.abs(q[:5] - watch[:5]).max()
-    if d > 2.0:
-        print(f"note: arm is {d:.1f} deg from the saved watch pose (fine if the whole board is in view)", flush=True)
+        if ref is None:
+            raise SystemExit(f"joint read failed ({type(e).__name__}: {e}) and no saved '{pose}' in poses.yaml")
+        print(f"WARNING: joint read failed ({type(e).__name__}: {e}); using poses.yaml:{pose}", flush=True)
+        return ref, f"poses.yaml:{pose} (fallback)"
+    if ref is not None:
+        d = np.abs(q[:5] - ref[:5]).max()
+        if d > 2.0:
+            print(f"note: arm is {d:.1f} deg from the saved {pose} (fine if the whole board is in view)", flush=True)
     return q, "follower (read-only)"
 
 

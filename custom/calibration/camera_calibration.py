@@ -66,7 +66,7 @@ def flat_result(res):
     K[1] *= sy
     out["runtime_size"] = list(RUNTIME)
     out["K_runtime"] = K.round(4).tolist()
-    out["K_runtime_note"] = "K scaled to runtime_size assuming that mode is a full-sensor downscale: verify before use"
+    out["K_runtime_note"] = "K scaled to runtime_size: valid because common.open_camera captures the full-sensor mode and downscales in software (the native 1280x720 MJPG mode is a centre crop)"
     return out
 
 

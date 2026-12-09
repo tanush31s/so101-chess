@@ -1,53 +1,62 @@
 {
   "sessions": {
     "0": {
-      "dx": 0.09527,
-      "dy": 0.022214,
-      "yaw_deg": 10.1951,
-      "scale_rank": 0.87166,
-      "scale_file": 0.88574,
-      "rms_mm": 1.995,
-      "rms_px": 7.612,
+      "dx": 0.181961,
+      "dy": 0.040011,
+      "yaw_deg": 4.8713,
+      "scale_rank": 0.98853,
+      "scale_file": 1.02109,
+      "nominal_square_mm": 30.0,
+      "accepted": true,
+      "acceptance": {
+        "scale_tol": 0.03,
+        "rms_px_max": 8.0,
+        "problems": []
+      },
+      "scale_rank_c28": 1.05914,
+      "scale_file_c28": 1.09402,
+      "rms_mm": 2.542,
+      "rms_px": 7.878,
       "n": 4,
       "n_used": 4,
-      "board_height_mm": 0.5,
-      "square_size_mm": 24.6,
-      "square_rank_mm": 24.41,
-      "square_file_mm": 24.8,
+      "board_height_mm": -35.0,
+      "square_size_mm": 30.14,
+      "square_rank_mm": 29.66,
+      "square_file_mm": 30.63,
       "orientation": "black",
       "clicked_outer_px": [
         [
-          559.0,
-          776.0
+          583.0,
+          750.0
         ],
         [
-          1324.0,
-          794.0
+          1379.0,
+          800.0
         ],
         [
-          1311.0,
-          66.0
+          1350.0,
+          99.0
         ],
         [
-          591.0,
-          50.0
+          675.0,
+          97.0
         ]
       ],
       "board_centre_world": [
-        0.30727,
-        0.02221,
-        0.0005
+        0.40196,
+        0.04001,
+        -0.035
       ],
       "drop_xy": [
-        0.3073,
-        -0.122
+        0.402,
+        -0.1275
       ],
       "spare_xy": [
-        0.2873,
-        -0.162
+        0.382,
+        -0.1675
       ],
-      "source": "Phase 2C (4-corner ray-plane fit, sq=24.4x24.8mm, 2026-12-08 13:34:10)",
-      "time": "2026-12-08T13:34:10"
+      "source": "Phase 2C (4-corner ray-plane fit, sq=29.7x30.6mm, 2026-12-09 12:59:30)",
+      "time": "2026-12-09T12:59:30"
     }
   },
   "episodes": {

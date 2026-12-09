@@ -139,10 +139,86 @@ def set_controls(device: str, controls: dict) -> None:
             print(f"v4l2 control {k}={v} failed: {r.stderr.strip()}", flush=True)
 
 
-def open_camera(resolution=None, calibration: bool = False):
-    """Open the wrist camera with V4L2 + MJPG at `resolution` (default: calib_resolution)."""
+def sensor_resolution() -> tuple:
+    """The full-field-of-view MJPG mode (camera.yaml sensor_resolution, default calib_resolution 1920x1080).
+    This camera's native 1280x720 MJPG mode is a 1:1 CENTRE CROP of it (67 % of the field of view, measured
+    2026-12-09: window x 319..1599, y 175..895), so smaller sizes are produced by software downscaling instead."""
     cfg = camera_cfg()
-    W, H = resolution or cfg.get("calib_resolution", (1920, 1080))
+    return tuple(int(v) for v in cfg.get("sensor_resolution", cfg.get("calib_resolution", (1920, 1080))))
+
+
+def capture_tag(size) -> str:
+    """How frames of `size` are produced by open_camera (stored with vision baselines / capture metadata)."""
+    sw, sh = sensor_resolution()
+    w, h = (int(v) for v in size)
+    return f"native {w}x{h}" if (w, h) == (sw, sh) else f"sensor {sw}x{sh} -> {w}x{h} INTER_AREA"
+
+
+def capture_ok(tag, size) -> bool:
+    """Frames recorded with capture tag `tag` (None = recorded before tags existed) match today's open_camera(size).
+    Untagged frames are only trusted at the full-sensor size (the native smaller modes were centre crops)."""
+    size = tuple(int(v) for v in size)
+    return tag == capture_tag(size) or (tag is None and size == sensor_resolution())
+
+
+class DownscaledCapture:
+    """cv2.VideoCapture at the full-sensor mode whose frames are downscaled (INTER_AREA) to `out_size`: same field
+    of view as the calibration resolution, so Intrinsics.scaled() is exact. read() / retrieve() / grab() / get()
+    / release() / isOpened() behave like cv2.VideoCapture at out_size; everything else is delegated."""
+
+    def __init__(self, cap, out_size, sensor_size):
+        self.cap = cap
+        self.out_size = (int(out_size[0]), int(out_size[1]))
+        self.sensor_size = (int(sensor_size[0]), int(sensor_size[1]))
+        self.capture_tag = capture_tag(self.out_size)
+
+    def _down(self, ok, frame):
+        if not ok or frame is None:
+            return ok, frame
+        if (frame.shape[1], frame.shape[0]) != self.out_size:
+            frame = cv2.resize(frame, self.out_size, interpolation=cv2.INTER_AREA)
+        return ok, frame
+
+    def read(self):
+        return self._down(*self.cap.read())
+
+    def retrieve(self, *a):
+        return self._down(*self.cap.retrieve(*a))
+
+    def grab(self):
+        return self.cap.grab()
+
+    def get(self, prop):
+        if prop == cv2.CAP_PROP_FRAME_WIDTH:
+            return float(self.out_size[0])
+        if prop == cv2.CAP_PROP_FRAME_HEIGHT:
+            return float(self.out_size[1])
+        return self.cap.get(prop)
+
+    def set(self, prop, value):
+        if prop in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT):
+            raise ValueError("DownscaledCapture: the sensor mode is fixed; open_camera() with another size instead")
+        return self.cap.set(prop, value)
+
+    def isOpened(self):
+        return self.cap.isOpened()
+
+    def release(self):
+        self.cap.release()
+
+    def __getattr__(self, name):
+        return getattr(self.cap, name)
+
+
+def open_camera(resolution=None, calibration: bool = False):
+    """Open the wrist camera with V4L2 + MJPG. The device is ALWAYS set to the full-sensor mode
+    (sensor_resolution(), 1920x1080); a smaller `resolution` (e.g. runtime 1280x720) is returned as a
+    DownscaledCapture (software INTER_AREA resize), never as the camera's native cropped mode."""
+    cfg = camera_cfg()
+    W, H = (int(v) for v in (resolution or cfg.get("calib_resolution", (1920, 1080))))
+    SW, SH = sensor_resolution()
+    if W > SW or H > SH:
+        raise SystemExit(f"requested {W}x{H} exceeds the full-sensor mode {SW}x{SH} (camera.yaml sensor_resolution)")
     dev = camera_device()
     if not dev or not os.path.exists(dev):
         raise SystemExit(f"wrist camera not found at {dev!r} (set SO101_WRIST_CAM in custom/config/.env)")
@@ -150,8 +226,8 @@ def open_camera(resolution=None, calibration: bool = False):
     if not cap.isOpened():
         raise SystemExit(f"could not open {dev}")
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*cfg.get("fourcc", "MJPG")))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, W)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, H)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, SW)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, SH)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     ok, frame = False, None
     for _ in range(40):
@@ -160,13 +236,18 @@ def open_camera(resolution=None, calibration: bool = False):
             break
         time.sleep(0.1)
     if not ok:
+        cap.release()
         raise SystemExit("camera delivered no frames")
-    if (frame.shape[1], frame.shape[0]) != (W, H):
-        raise SystemExit(f"camera gave {frame.shape[1]}x{frame.shape[0]}, expected {W}x{H}")
+    if (frame.shape[1], frame.shape[0]) != (SW, SH):
+        cap.release()
+        raise SystemExit(f"camera gave {frame.shape[1]}x{frame.shape[0]}, expected the full-sensor {SW}x{SH} mode")
     set_controls(dev, cfg.get("controls", {}))
     if calibration:
         set_controls(dev, cfg.get("calibration_controls", {}))
-    return cap
+    if (W, H) == (SW, SH):
+        return cap
+    print(f"camera: {SW}x{SH} MJPG (full sensor) -> {W}x{H} software downscale (INTER_AREA)", flush=True)
+    return DownscaledCapture(cap, (W, H), (SW, SH))
 
 
 def grab(cap, flush: int = 4):
@@ -186,7 +267,8 @@ class Intrinsics:
     size: tuple           # (W, H)
 
     def scaled(self, size) -> "Intrinsics":
-        """Same lens at another resolution, assuming that mode is a full-sensor downscale (verify!)."""
+        """Same lens at another resolution of the SAME field of view. open_camera() guarantees this for sizes below
+        sensor_resolution() by software downscaling (the camera's native 1280x720 mode is a crop and would not fit)."""
         sx, sy = size[0] / self.size[0], size[1] / self.size[1]
         K = self.K.copy()
         K[0] *= sx

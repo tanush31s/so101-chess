@@ -8,6 +8,11 @@ calib_resolution:
 runtime_resolution:
 - 1280
 - 720
+# Full-FOV MJPG mode the device is ALWAYS opened in. The native 1280x720 MJPG mode is a 1:1 centre crop
+# (67 % FOV, cuts the far board edge), so runtime 1280x720 frames are software-downscaled from this mode.
+sensor_resolution:
+- 1920
+- 1080
 controls:
   power_line_frequency: 1
 calibration_controls:

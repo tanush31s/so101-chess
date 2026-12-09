@@ -1,7 +1,7 @@
 """Phase 2C — Board Pose Calibration (Linux-adapted, custom/config/board_poses.json).
 
 Clicks the 4 outer corners of the 8x8 playing grid (clockwise from bottom-left: h8, a8, a1, h1 for Black-facing),
-projects them onto the table plane z = board_height_mm (0.5 mm) via calibrated Intrinsics (Phase 2A) +
+projects them onto the board plane z = board_height_mm (board.yaml; 0.0 mm floor sheet) via calibrated Intrinsics (Phase 2A) +
 Hand-Eye (Phase 2B), fits exact 2D pose (dx, dy, yaw_deg) + independent (scale_rank, scale_file) so non-square
 designer sheets align to < 1 mm across all 64 squares, and writes custom/config/board_poses.json.
 
@@ -34,12 +34,40 @@ def read_follower_joints() -> np.ndarray:
     port = os.environ["SO101_FOLLOWER_PORT"]
     fid = os.environ.get("SO101_FOLLOWER_ID", "follower_arm_1")
     robot = SOFollower(SOFollowerRobotConfig(port=port, id=fid, use_degrees=True))
-    robot.bus.connect()
+    robot.bus.connect(handshake=False)
     try:
         obs = robot.bus.sync_read("Present_Position")
         return np.array([float(obs[j]) for j in common.JOINTS], dtype=np.float64)
     finally:
-        robot.bus.disconnect()
+        try:
+            robot.bus.disconnect(disable_torque=False)
+        except TypeError:
+            robot.bus.disconnect()
+
+
+def board_centre_xy(scene, square_m: float) -> np.ndarray:
+    """Grid centre (rotation / scale pivot) for a nominal square S: board_gap + 4 S along X, upstream Y.
+    Identical to upstream cfg.board_centre for S = C.SQUARE (28 mm); for the 30 mm sheet it keeps
+    scale_rank / scale_file ~ 1.0 (no double scaling)."""
+    return np.array([float(scene.cfg.board_gap) + 4.0 * square_m, float(scene.cfg.board_centre[1])])
+
+
+def joint_limit_warnings(q6, margin_deg: float = 5.0) -> list[str]:
+    """Joints within margin_deg of the LeRobot calibration range (use_degrees: 0 deg = range midpoint)."""
+    cal_p = (Path.home() / ".cache/huggingface/lerobot/calibration/robots/so_follower"
+             / f"{os.environ.get('SO101_FOLLOWER_ID', 'follower_arm_1')}.json")
+    if not cal_p.exists():
+        return [f"no LeRobot calibration at {cal_p}"]
+    cal = json.loads(cal_p.read_text())
+    out = []
+    for j, q in zip(common.JOINTS[:5], np.asarray(q6, float)[:5]):
+        c = cal.get(j)
+        if not c:
+            continue
+        half = (c["range_max"] - c["range_min"]) / 2.0 * 360.0 / 4096.0
+        if half - abs(q) < margin_deg:
+            out.append(f"{j} = {q:+.1f} deg is within {margin_deg:.0f} deg of its limit (+/-{half:.1f} deg)")
+    return out
 
 
 def cam_pose_world_exact(q6: np.ndarray):
@@ -61,13 +89,54 @@ def cam_pose_world_exact(q6: np.ndarray):
     return R_cw, t_cw
 
 
+HEADER_BG = (20, 20, 20)
+SCALE_TOL = 0.03          # accept scale_rank / scale_file in 1 +/- SCALE_TOL (30.0 +/- 0.9 mm)
+RMS_PX_MAX = 8.0
+
+
+def _header_px(h: int) -> int:
+    """Header strip height: 70 px at 720p, proportional for other frame heights (readable when the window scales)."""
+    return int(round(70 * max(1.0, h / 720.0)))
+
+
+def _canvas_to_frame(x: int, y: int, hdr: int, w: int, h: int):
+    """Canvas (header + frame) click -> frame pixel; None for clicks in the header strip."""
+    y = y - hdr
+    if y < 0:
+        return None
+    return int(min(max(x, 0), w - 1)), int(min(max(y, 0), h - 1))
+
+
+def _click_canvas(frame_bgr: np.ndarray, pts, labels, hdr: int) -> np.ndarray:
+    """Header strip ABOVE the frame (prompt + key hints); the frame itself is untouched except the clicked markers."""
+    h = frame_bgr.shape[0]
+    vis = frame_bgr.copy()
+    for i, (px, py) in enumerate(pts):
+        cv2.circle(vis, (int(px), int(py)), 8, (0, 255, 0), -1, cv2.LINE_AA)
+        cv2.putText(vis, labels[i], (int(px) + 12, int(py) - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
+    if len(pts) >= 2:
+        cv2.polylines(vis, [np.array(pts, np.int32)], len(pts) == 4, (0, 220, 0), 2, cv2.LINE_AA)
+    canvas = cv2.copyMakeBorder(vis, hdr, 0, 0, 0, cv2.BORDER_CONSTANT, value=HEADER_BG)
+    fs = max(1.0, h / 720.0)
+    prompt = (f"Click {labels[len(pts)]}" if len(pts) < 4 else
+              "All 4 corners clicked: ENTER/SPACE to solve, 'r' to reset")
+    cv2.putText(canvas, prompt, (12, int(30 * fs)), cv2.FONT_HERSHEY_SIMPLEX, 0.8 * fs, (0, 255, 255), max(1, int(2 * fs)),
+                cv2.LINE_AA)
+    cv2.putText(canvas, "clockwise from bottom-left   r reset   Enter/Space solve   q quit",
+                (12, int(58 * fs)), cv2.FONT_HERSHEY_SIMPLEX, 0.55 * fs, (200, 200, 200), 1, cv2.LINE_AA)
+    return canvas
+
+
 def click_four_corners(frame_bgr: np.ndarray, orientation: str) -> np.ndarray:
-    """Click the 4 outer corners of the 8x8 grid clockwise starting from bottom-left in the image."""
+    """Click the 4 outer corners of the 8x8 grid clockwise starting from bottom-left in the image. Instructions live in
+    a header strip above the frame, so no board pixel (e.g. the far corners a1 / h1 near the top) is ever covered."""
     labels = (
         ["1: bottom-left (h8)", "2: bottom-right (a8)", "3: top-right (a1)", "4: top-left (h1)"]
         if orientation == "black"
         else ["1: bottom-left (a1)", "2: bottom-right (h1)", "3: top-right (h8)", "4: top-left (a8)"]
     )
+    h, w = frame_bgr.shape[:2]
+    hdr = _header_px(h)
     pts: list[tuple[int, int]] = []
     win = "Phase 2C: Click 4 Outer Corners Clockwise from Bottom-Left (r=reset, Enter=solve, q=quit)"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
@@ -75,20 +144,13 @@ def click_four_corners(frame_bgr: np.ndarray, orientation: str) -> np.ndarray:
 
     def on_mouse(event, x, y, flags, param):
         if event == cv2.EVENT_LBUTTONDOWN and len(pts) < 4:
-            pts.append((x, y))
+            p = _canvas_to_frame(x, y, hdr, w, h)
+            if p is not None:
+                pts.append(p)
 
     cv2.setMouseCallback(win, on_mouse)
     while True:
-        vis = frame_bgr.copy()
-        for i, (px, py) in enumerate(pts):
-            cv2.circle(vis, (px, py), 8, (0, 255, 0), -1, cv2.LINE_AA)
-            cv2.putText(vis, labels[i], (px + 12, py - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
-        if len(pts) >= 2:
-            cv2.polylines(vis, [np.array(pts, np.int32)], len(pts) == 4, (0, 220, 0), 2, cv2.LINE_AA)
-        prompt = f"Click {labels[len(pts)]}" if len(pts) < 4 else "All 4 corners clicked! Press ENTER/SPACE to solve, or 'r' to reset."
-        cv2.rectangle(vis, (10, 10), (1220, 56), (0, 0, 0), -1)
-        cv2.putText(vis, prompt, (20, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.82, (0, 255, 255), 2)
-        cv2.imshow(win, vis)
+        cv2.imshow(win, _click_canvas(frame_bgr, pts, labels, hdr))
         key = cv2.waitKey(30) & 0xFF
         if key in (13, 32) and len(pts) == 4:
             break
@@ -99,6 +161,20 @@ def click_four_corners(frame_bgr: np.ndarray, orientation: str) -> np.ndarray:
             raise SystemExit("Aborted by user.")
     cv2.destroyAllWindows()
     return np.array(pts, dtype=np.float64)
+
+
+def fit_acceptance(fit: dict, square_m: float, scale_tol: float = SCALE_TOL, rms_px_max: float = RMS_PX_MAX) -> list:
+    """Phase 2C acceptance: scales within 1 +/- scale_tol and corner residual < rms_px_max. -> list of problems."""
+    problems = []
+    for k in ("scale_rank", "scale_file"):
+        if not 1.0 - scale_tol <= fit[k] <= 1.0 + scale_tol:
+            problems.append(f"{k} = {fit[k]:.4f} outside {1 - scale_tol:.2f}..{1 + scale_tol:.2f} (square "
+                            f"{fit[k] * square_m * 1000:.2f} mm vs {square_m * 1000:.1f} +/- "
+                            f"{scale_tol * square_m * 1000:.1f} mm): wrong clicks, print scale, board.yaml "
+                            f"square_size_mm or board_height_mm")
+    if fit["rms_px"] >= rms_px_max:
+        problems.append(f"corner residual {fit['rms_px']:.2f} px >= {rms_px_max:.1f} px")
+    return problems
 
 
 def fit_board_from_four_corners(clicked_px: np.ndarray, intr: common.Intrinsics,
@@ -128,7 +204,7 @@ def fit_board_from_four_corners(clicked_px: np.ndarray, intr: common.Intrinsics,
     yaw_rad = float(np.arctan2(v_rank[1], v_rank[0]))
     R2 = np.array([[np.cos(yaw_rad), -np.sin(yaw_rad)], [np.sin(yaw_rad), np.cos(yaw_rad)]])
 
-    bc = scene.cfg.board_centre[:2]
+    bc = board_centre_xy(scene, square_m)
     centre_xy = pts_w[:, :2].mean(axis=0)
     dxy = centre_xy - bc
 
@@ -170,7 +246,7 @@ def draw_overlay(frame_bgr: np.ndarray, intr: common.Intrinsics, R_cw: np.ndarra
     """Project all 64 square centers (a1..h8) and 9x9 grid lines onto the image."""
     vis = frame_bgr.copy()
     gap = scene.cfg.board_gap
-    bc = scene.cfg.board_centre[:2]
+    bc = board_centre_xy(scene, square_m)
     a = np.radians(fit["yaw_deg"])
     R2 = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
     dxy = np.array([fit["dx"], fit["dy"]])
@@ -209,10 +285,18 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--click", action="store_true", help="Click the 4 outer corners manually (default)")
     ap.add_argument("--reclick", default=None, help="Re-click using saved board_raw.jpg + capture.json in this run dir")
+    ap.add_argument("--save-watch-pose", action="store_true",
+                    help="Store the capture joints as custom/config/poses.yaml:watch_pose (only if the fit is accepted)")
+    ap.add_argument("--force", action="store_true", help="Write board_poses.json even if the acceptance checks fail")
     args = ap.parse_args()
 
     bcfg = common.load_yaml("board.yaml")
-    square_m = float(bcfg.get("square_size_mm", 26.0)) / 1000.0
+    # NOMINAL square = board.yaml square_size_mm (30.0 mm printed sheet). board_poses.json stores it as
+    # nominal_square_mm so scale_rank / scale_file (~1.0 on a 100 % print) are relative to it; legacy sessions without
+    # the field are relative to upstream C.SQUARE (28 mm). *_c28 fields give the upstream-relative scales.
+    import chess_sim.config as C
+    square_m = float(bcfg.get("square_size_mm", C.SQUARE * 1000.0)) / 1000.0
+    print(f"nominal square {square_m * 1000:.2f} mm (board.yaml)", flush=True)
     board_z_m = float(bcfg.get("board_height_mm", 0.5)) / 1000.0
     orientation = str(bcfg.get("orientation", "black")).lower()
     scene = sim_overrides.custom_scene()
@@ -238,6 +322,8 @@ def main():
         cv2.imwrite(str(out_dir / "board_raw.jpg"), frame)
         (out_dir / "capture.json").write_text(json.dumps({"joints": q6.tolist()}, indent=2))
 
+    for w in joint_limit_warnings(q6):
+        print(f"WARNING: {w}", flush=True)
     R_cw, t_cw = cam_pose_world_exact(q6)
     clicked = click_four_corners(frame, orientation)
     fit = fit_board_from_four_corners(clicked, intr, R_cw, t_cw, square_m, board_z_m, orientation, scene)
@@ -245,6 +331,14 @@ def main():
     overlay = draw_overlay(frame, intr, R_cw, t_cw, fit, scene, square_m, board_z_m, orientation)
     overlay_path = out_dir / "board_overlay.jpg"
     cv2.imwrite(str(overlay_path), overlay)
+
+    problems = fit_acceptance(fit, square_m)
+    if problems:
+        print("\nFIT NOT ACCEPTED:\n  " + "\n  ".join(problems), flush=True)
+        if not args.force:
+            print(f"board_poses.json NOT written (overlay: {common.rel(overlay_path)}); re-run with --reclick "
+                  f"{common.rel(out_dir)} or pass --force", flush=True)
+            raise SystemExit(2)
 
     centre_w = fit["pts_w"].mean(axis=0)
     poses_doc = {
@@ -255,6 +349,11 @@ def main():
                 "yaw_deg": round(fit["yaw_deg"], 4),
                 "scale_rank": round(fit["scale_rank"], 5),
                 "scale_file": round(fit["scale_file"], 5),
+                "nominal_square_mm": round(square_m * 1000.0, 3),
+                "accepted": not problems,
+                "acceptance": {"scale_tol": SCALE_TOL, "rms_px_max": RMS_PX_MAX, "problems": problems},
+                "scale_rank_c28": round(fit["scale_rank"] * square_m / C.SQUARE, 5),
+                "scale_file_c28": round(fit["scale_file"] * square_m / C.SQUARE, 5),
                 "rms_mm": round(fit["rms_mm"], 3),
                 "rms_px": round(fit["rms_px"], 3),
                 "n": 4,
@@ -275,16 +374,10 @@ def main():
         "episodes": {"0": 0},
     }
     BOARD_POSES_JSON.write_text(json.dumps(poses_doc, indent=2))
-
-    # Sync CLAUDE.md
-    claude_p = Path("CLAUDE.md")
-    if claude_p.exists():
-        ctxt = claude_p.read_text()
-        ctxt = ctxt.replace(
-            "2C Board Calibration ACTIVE.",
-            f"2C Board Calibration COMPLETE (`{fit['rms_mm']:.2f} mm` fit, `sq={fit['sq_rank_mm']:.1f}x{fit['sq_file_mm']:.1f} mm`, `custom/config/board_poses.json`)."
-        )
-        claude_p.write_text(ctxt)
+    if args.save_watch_pose:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vision"))
+        import common_vision
+        common_vision.save_pose("watch_pose", q6, f"Phase 2C capture {common.rel(out_dir)}")
 
     print(f"\nPhase 2C Board Calibration COMPLETE:")
     print(f"  Board centre (world): {np.round(centre_w * 1000, 1).tolist()} mm")

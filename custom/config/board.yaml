@@ -1,6 +1,9 @@
-# Chessboard & workspace (CLAUDE.md section 5). Finalised in Phase 2C.
+# Chessboard & workspace (CLAUDE.md section 5).
+# Printed A3 sheet custom/config/chessboard_30mm_A3.pdf (light tan #AF825A / cream #EEE8DC), taped flat on the floor.
 rows: 8
 cols: 8
-square_size_mm: 24.6               # measured via Phase 2C ray-plane fit (24.41 mm rank x 24.80 mm file)
-board_height_mm: 0.5               # flat designer sheet chessboard directly on the table plane
+square_size_mm: 30.0               # NOMINAL printed pitch (240.0 mm 8x8 grid). Phase 2C fits relative to it
+                                   # (board_poses.json nominal_square_mm; scale_rank / scale_file ~1.000 on a 100 % print)
+board_height_mm: -35.0             # measured floor offset below the robot base plane (sheet on the floor)
 orientation: black                 # arm sits behind Black (h8/a8 near base, a1/h1 far)
+# Toy 24.6 mm board (0.5 mm table plane) configs: custom/config/archive_toy24mm/

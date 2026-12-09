@@ -129,21 +129,41 @@ class SquareClassifier:
 
     # ------------------------------------------------------------------ persistence
     @classmethod
-    def load(cls, path: Path = cvn.BASELINE_JSON) -> "SquareClassifier":
+    def load(cls, path: Path | None = None, pose: str = "watch_pose") -> "SquareClassifier":
+        path = Path(path) if path else cvn.baseline_path(pose)
         if not path.exists():
-            raise SystemExit(f"{common.rel(path)} missing: run square_classifier.py --calibrate-empty first")
+            raise SystemExit(f"{common.rel(path)} missing: run square_classifier.py --calibrate-empty "
+                             f"--click-refine --pose {pose} first")
         base = json.loads(path.read_text())
         npz = path.with_suffix(".npz")
         arrays = dict(np.load(npz)) if npz.exists() else {}
-        return cls(base, arrays)
+        clf = cls(base, arrays)
+        clf.check_capture()
+        return clf
 
-    def save(self, path: Path = cvn.BASELINE_JSON):
+    def save(self, path: Path | None = None, pose: str | None = None):
+        path = Path(path) if path else cvn.baseline_path(pose or self.base.get("pose", "watch_pose"))
         path.write_text(json.dumps(self.base, indent=1))
         np.savez_compressed(path.with_suffix(".npz"), **self.arr)
         print(f"saved {common.rel(path)} (+ .npz)", flush=True)
 
     def check_compatible(self):
         """A baseline written by an older feature set cannot be used with this code: retrain from its frames."""
+        self.check_capture()
+        self._check_features()
+
+    def check_capture(self):
+        """A baseline captured in the camera's native (centre-cropped) 1280x720 mode has another field of view than
+        the full-sensor downscaled frames open_camera() delivers now: re-capture it."""
+        size = tuple(self.base.get("size") or cvn.DEFAULT_SIZE)
+        want = common.capture_tag(size)
+        if not common.capture_ok(self.base.get("capture"), size):
+            got = self.base.get("capture") or f"native {size[0]}x{size[1]} (the camera's centre-cropped mode)"
+            raise SystemExit(f"empty_board_baseline frames were captured as '{got}', but frames are now captured as "
+                             f"'{want}' (different field of view): re-run square_classifier.py --calibrate-empty "
+                             f"--click-refine and --calibrate-start")
+
+    def _check_features(self):
         if (self.base.get("features") != list(FEATURES) or "base_lab_pad" not in self.arr
                 or ("empty_gate" in self.base and "features" not in self.base["empty_gate"])):
             src = self.base.get("source") or "custom/vision/output/calib_<ts>"
@@ -266,7 +286,8 @@ class SquareClassifier:
                     "base_gmag_mean": gm.mean(1).astype(np.float32), "base_gmag_std": gm.std(1).astype(np.float32),
                     "base_lab_pad": lab_pad.astype(np.float32), "base_clip": base_clip}
         self.base = {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "source": source,
-                     "size": list(projector.size), "projector": projector.to_dict(), "camera_controls": locked or {},
+                     "size": list(projector.size), "capture": common.capture_tag(projector.size),
+                     "projector": projector.to_dict(), "camera_controls": locked or {},
                      "patch": {"n": N, "margin": MARGIN, "core_inset": CORE_INSET, "de_tau": DE_TAU, "edge_floor": EDGE_FLOOR, "shift_px": SHIFT_PX},
                      "square_type": {SQUARES[i][0]: ("light" if LIGHT[i] else "dark") for i in range(64)},
                      "square_L": {SQUARES[i][0]: round(float(L_sq[i]), 2) for i in range(64)},
@@ -495,6 +516,54 @@ def draw_states(frame, projector, res, extra: str = "") -> np.ndarray:
     return vis
 
 
+# --------------------------------------------------------------------------- pre-flight (30 mm floor sheet)
+PREFLIGHT = {"edge_margin_px": 15.0, "max_clip_frac": 0.01, "min_square_px": 40.0}
+
+
+def preflight(frame, projector: BoardProjector, edge_margin_px: float | None = None,
+              max_clip_frac: float | None = None, min_square_px: float | None = None) -> dict:
+    """Checks run on the EMPTY board before a baseline is saved. Thresholds are for 1280x720 and scale with the frame
+    width. Returns {ok, problems, coverage_margin_px, clip_frac_light, median_square_px}."""
+    sc = frame.shape[1] / 1280.0
+    edge = (PREFLIGHT["edge_margin_px"] if edge_margin_px is None else edge_margin_px) * sc
+    max_clip = PREFLIGHT["max_clip_frac"] if max_clip_frac is None else max_clip_frac
+    min_sq = (PREFLIGHT["min_square_px"] if min_square_px is None else min_square_px) * sc
+    h, w = frame.shape[:2]
+    fs, rs = np.meshgrid(np.arange(9) - 0.5, np.arange(9) + 0.5, indexing="ij")
+    grid = projector._board_to_px(np.column_stack([fs.ravel(), rs.ravel()])).reshape(9, 9, 2)   # [file edge, rank edge]
+    margin = float(np.min(np.stack([grid[..., 0], grid[..., 1], w - 1 - grid[..., 0], h - 1 - grid[..., 1]])))
+    edges = np.concatenate([np.linalg.norm(np.diff(grid, axis=0), axis=-1).ravel(),
+                            np.linalg.norm(np.diff(grid, axis=1), axis=-1).ravel()])
+    med_sq = float(np.median(edges))
+    raw = projector.rectify_all(frame, N, MARGIN)
+    clip = (raw >= CLIP_U8).any(-1)
+    clip_light = float(clip[LIGHT].mean())
+    problems = []
+    if margin < edge:
+        problems.append(f"coverage: the 81 grid corners must lie >= {edge:.0f} px inside the frame (closest "
+                        f"{margin:.0f} px): re-pose the arm so the whole 240 mm board is in view")
+    if clip_light > max_clip:
+        problems.append(f"cream clipping: {clip_light * 100:.1f} % of light-square pixels are >= {CLIP_U8} "
+                        f"(max {max_clip * 100:.0f} %): lower exposure_time_absolute in custom/config/camera.yaml "
+                        f"(vision_controls) or dim / diffuse the light")
+    if med_sq < min_sq:
+        problems.append(f"square size: median square edge {med_sq:.1f} px < {min_sq:.0f} px: move the camera closer")
+    return {"ok": not problems, "problems": problems, "coverage_margin_px": round(margin, 1),
+            "clip_frac_light": round(clip_light, 4), "median_square_px": round(med_sq, 1)}
+
+
+def _report_preflight(pf: dict, force: bool, od: Path | None = None):
+    print(f"pre-flight: corner margin {pf['coverage_margin_px']} px, cream clipping "
+          f"{pf['clip_frac_light'] * 100:.2f} %, median square {pf['median_square_px']} px", flush=True)
+    if pf["ok"]:
+        return
+    msg = "PRE-FLIGHT FAILED:\n  " + "\n  ".join(pf["problems"])
+    if not force:
+        raise SystemExit(msg + f"\nbaseline NOT saved{f' (frames kept in {common.rel(od)})' if od else ''}; "
+                               f"pass --force to override")
+    print(msg + "\n(--force: saving anyway)", flush=True)
+
+
 # --------------------------------------------------------------------------- CLI
 def _projector_for_calibration(frame, q6, size, click_refine: bool) -> BoardProjector:
     proj = BoardProjector(q6=q6, size=size)
@@ -509,8 +578,12 @@ def _projector_for_calibration(frame, q6, size, click_refine: bool) -> BoardProj
 
 def cmd_calibrate_empty(args):
     size = cvn.parse_size(args.res)
-    q6, qsrc = cvn.get_joints(args.no_serial)
-    print(f"joints ({qsrc}): {np.round(q6, 2).tolist()}", flush=True)
+    q6, qsrc = cvn.get_joints(args.no_serial, pose=args.pose)
+    print(f"joints ({qsrc}): {np.round(q6, 2).tolist()}  pose {args.pose}", flush=True)
+    if args.save_pose:
+        if not qsrc.startswith("follower"):
+            raise SystemExit("--save-pose needs a live read-only joint read (drop --no-serial; free the port)")
+        cvn.save_pose(args.pose, q6, "square_classifier.py --calibrate-empty --save-pose")
     cap, locked = cvn.open_vision_camera(size)
     try:
         input("EMPTY the board completely (no pieces, no hands), then press Enter... ")
@@ -521,19 +594,23 @@ def cmd_calibrate_empty(args):
     for k, f in enumerate(frames):
         cv2.imwrite(str(od / f"empty_{k:02d}.png"), f)
     proj = _projector_for_calibration(med, q6, size, args.click_refine)
+    cv2.imwrite(str(od / "projection.jpg"), proj.draw(med))
+    (od / "meta.json").write_text(json.dumps({"projector": proj.to_dict(), "camera_controls": locked,
+                                              "capture": common.capture_tag(size),
+                                              "joints_source": qsrc, "pose": args.pose}, indent=2))
+    pf = preflight(med, proj)
+    _report_preflight(pf, args.force, od)
     clf = SquareClassifier()
     clf.calibrate_empty(frames, proj, locked, source=common.rel(od))
-    (od / "meta.json").write_text(json.dumps({"projector": proj.to_dict(), "camera_controls": locked,
-                                              "joints_source": qsrc}, indent=2))
-    cv2.imwrite(str(od / "projection.jpg"), proj.draw(med))
-    clf.save()
+    clf.base.update(pose=args.pose, preflight=pf)
+    clf.save(pose=args.pose)
     print(f"frames + overlay in {common.rel(od)}; next: --calibrate-start", flush=True)
 
 
 def cmd_calibrate_start(args):
-    clf = SquareClassifier.load()
+    clf = SquareClassifier.load(pose=args.pose)
     size = tuple(clf.base["size"])
-    q6, qsrc = cvn.get_joints(args.no_serial)
+    q6, qsrc = cvn.get_joints(args.no_serial, pose=args.pose)
     proj = clf.projector(q6=q6, size=size)
     if clf.base["projector"].get("H") is not None and not proj.h_valid():
         print("WARNING: the arm moved since --calibrate-empty: redo --calibrate-empty at this pose", flush=True)
@@ -555,16 +632,16 @@ def cmd_calibrate_start(args):
     res = clf.classify(frames[-1], proj, empty_hint=start_labels() == 0)
     print(ascii_board(res["states"], res["conf"], "white"))
     cv2.imwrite(str(od / "start_classified.jpg"), draw_states(frames[-1], proj, res, "start position"))
-    clf.save()
+    clf.save(pose=args.pose)
 
 
 def cmd_test(args):
-    clf = SquareClassifier.load()
+    clf = SquareClassifier.load(pose=args.pose)
     if args.image:
         frame = cv2.imread(args.image)
         q6 = None
     else:
-        q6, _ = cvn.get_joints(args.no_serial)
+        q6, _ = cvn.get_joints(args.no_serial, pose=args.pose)
         cap, _ = cvn.open_vision_camera(tuple(clf.base["size"]), clf.base.get("camera_controls") or None)
         try:
             frame, _ = cvn.average_frames(cap, 3)
@@ -595,15 +672,24 @@ def cmd_train_from(args):
     start = [cv2.imread(str(p)) for p in sorted(d.glob("start_*.png"))]
     if not empty:
         raise SystemExit(f"no empty_*.png in {d}")
-    proj = BoardProjector.from_dict(meta["projector"], size=(empty[0].shape[1], empty[0].shape[0]))
+    fsize = (empty[0].shape[1], empty[0].shape[0])
+    if not common.capture_ok(meta.get("capture"), fsize):
+        raise SystemExit(f"{d} frames were captured as {meta.get('capture') or f'the native {fsize[0]}x{fsize[1]} mode (a centre crop)'}"
+                         f", not {common.capture_tag(fsize)}: re-capture with --calibrate-empty --click-refine")
+    proj = BoardProjector.from_dict(meta["projector"], size=fsize)
+    pose = meta.get("pose", args.pose)
+    med = np.median(np.stack(empty), axis=0).astype(np.uint8)
+    pf = preflight(med, proj)
+    _report_preflight(pf, args.force)
     clf = SquareClassifier()
     clf.calibrate_empty(empty, proj, meta.get("camera_controls"), source=common.rel(d))
+    clf.base.update(pose=pose, preflight=pf)
     if start:
         try:
             clf.calibrate_start(start, proj)
         except CalibrationMismatch as e:
             raise SystemExit(f"NOT SAVED: {e}")
-    clf.save()
+    clf.save(pose=pose)
 
 
 def main():
@@ -618,7 +704,11 @@ def main():
     ap.add_argument("--image", help="with --test: classify a saved frame")
     ap.add_argument("--res", help="WxH (default runtime 1280x720)")
     ap.add_argument("--frames", type=int, default=5)
-    ap.add_argument("--no-serial", action="store_true", help="never read the follower; use watch_pose.json")
+    ap.add_argument("--no-serial", action="store_true", help="never read the follower; use poses.yaml:POSE")
+    ap.add_argument("--pose", default="watch_pose", help="poses.yaml entry; selects empty_board_baseline[_<pose>].json")
+    ap.add_argument("--save-pose", action="store_true", help="--calibrate-empty: store the read-only joint read as "
+                                                              "poses.yaml:POSE")
+    ap.add_argument("--force", action="store_true", help="save even if the pre-flight checks fail")
     args = ap.parse_args()
     if args.calibrate_empty:
         cmd_calibrate_empty(args)

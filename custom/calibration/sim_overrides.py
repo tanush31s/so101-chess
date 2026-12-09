@@ -39,18 +39,33 @@ def _config():
 
 def zero_offsets() -> None:
     C = _config()
+    _state.setdefault("orig", (C.HAND_EYE, np.array(C.JOINT_ZERO_OFFSETS_DEG, float).copy()))
     C.HAND_EYE = None
     C.JOINT_ZERO_OFFSETS_DEG = np.zeros(5)
     _state["mode"] = "solve"
 
 
 def solve_scene():
-    """Stock scene (loaded read-only) + zero joint offsets: pure model kinematics for hand-eye solving."""
+    """Stock scene (loaded read-only) + zero joint offsets: pure model kinematics for hand-eye solving.
+
+    Built ONCE per process and cached: after zero_offsets() the upstream config key no longer matches the stored
+    default XML, so a second ChessScene() would regenerate scene/chess_scene_<hash>.xml and assets/board_texture.png
+    INSIDE upstream/ (seen in Phase 3 when the projector and cam_pose_world_exact both asked for a scene)."""
+    if _state.get("solve_scene") is not None:
+        zero_offsets()
+        return _state["solve_scene"]
+    if _state["mode"] == "use":
+        raise RuntimeError("solve_scene() after apply('use'): building ChessScene now would write into upstream/; "
+                           "call solve_scene() first")
     import chess
     from chess_sim.scene import ChessScene
+    if "orig" in _state:             # offsets already zeroed: restore the stock config so the stored XML matches
+        C = _config()
+        C.HAND_EYE, C.JOINT_ZERO_OFFSETS_DEG = _state["orig"][0], _state["orig"][1].copy()
     scene = ChessScene()            # stored default XML matches the untouched config: nothing is written
     scene.set_position(chess.STARTING_FEN)
     zero_offsets()
+    _state["solve_scene"] = scene
     return scene
 
 

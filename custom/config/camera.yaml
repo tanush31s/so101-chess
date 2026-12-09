@@ -30,10 +30,21 @@ target:
   - 8
   - 5
   square_mm: 25.0
+# Board-vision camera controls (custom/vision/common_vision.py). fixed (default): square_classifier.py --calibrate-empty
+# locks exactly the numbers below (manual exposure / WB flags first, then the values; read back + verified) and stores
+# the read-back record in empty_board_baseline.json:camera_controls, re-applied on every open. auto_then_lock lets AE /
+# AWB settle on the cleared board instead -- it chose exposure 184 on the cream sheet (2026-12-09), which lowered the
+# cream-on-cream contrast of the rank-2 white pawns; keep 210. backlight_compensation 0 = no scene-dependent brightness.
 vision_controls:
   mode: fixed
+  settle_s: 2.0
   exposure_time_absolute: 210
   white_balance_temperature: 4600
   gain: 15
   gamma: 135
   backlight_compensation: 0
+# game_state_tracker.py settle gate after an 'occluded' / 'lighting_changed' read (see its docstring, step 1b)
+vision:
+  settle_s: 0.8
+  settle_frames: 5
+  settle_warn_s: 10.0

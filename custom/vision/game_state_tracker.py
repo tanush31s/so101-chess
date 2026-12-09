@@ -4,6 +4,11 @@ Pipeline per frame:
   1. stability gate (cf. upstream play/human_move_watch.py): mean |grey(t) - grey(t-1)| over the board mask; the board
      must be still for >= stable_s before it is read (a moving hand = motion; a resting hand = many squares that no
      legal move explains -> 'occluded').
+  1b. settle gate: after an 'occluded' (hand resting over the board) or 'lighting_changed' read the board is SETTLING:
+     every still frame is probed (classify + decide + Tier 1, no Tier 2, nothing logged) and only after >= settle_frames
+     consecutive clean probes spanning >= settle_s (camera.yaml vision:, default 0.8 s) is the board read normally, so
+     a transitional frame can neither be accepted as a move nor trigger verify_manual / Tier 2. 'settling' and
+     'settled' are logged once each; one 'settle_timeout' reminder if the board stays dirty for > settle_warn_s.
   2. SquareClassifier -> p(empty / white / black) for all 64 squares.
   3. Likelihood over the LEGAL moves (replaces upstream board_reader.infer_move's exact match, which one misread square
      defeats): score(m) = sum_sq log p(obs_sq = expected_sq after m), plus a 'no move' candidate. Captures, en passant
@@ -16,6 +21,11 @@ Pipeline per frame:
   5. Tier 1 (recover): on ambiguous / unexplained / occluded, or 1-2 low-confidence squares on a no-change read, score
      ALL legal moves, mask the likelihood to squares some legal move changes (others = suspect_squares, <= 2), softmax
      posterior (+ optional --engine-prior Stockfish tie-break, <= 1.5 nats); accept only P >= 0.97 and >= 3 nats.
+     A new piece read with p >= 0.85 on an empty square rules out 'no move' (also routes a 'no_change' read here);
+     a vacated square still reading the colour of the piece in front of it is perspective overhang (g2 pawn over
+     g1 after Nf3: the camera looks from rank 8 toward rank 1). If that leaves several moves (g1 / d1 / f2 all still
+     read W >= 0.85), the per-square patch delta against the frame of the last ACCEPTED board picks the one whose
+     from-square visibly changed; none / several changed -> needs_verify.
   6. Tier 2 (needs_verify, once per stable board state): without --allow-motion -> 'verify_manual' (check the
      disputed squares). With --allow-motion + typed MOVE: arm_motion.PoseMover watch_pose -> verify_pose (its own
      baseline / homography: square_classifier.py --pose verify_pose) -> watch_pose; per disputed square keep the
@@ -43,8 +53,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common_vision as cvn  # noqa: E402
 from common_vision import common  # noqa: E402
-from square_classifier import SquareClassifier, labels_from_board, draw_states, CLASSES  # noqa: E402
+from square_classifier import (SquareClassifier, labels_from_board, draw_states, patch_delta, photometric_match,  # noqa: E402
+                               CLASSES)
 
+DIRTY = ("occluded", "lighting_changed")    # reads that put the tracker into the settle gate
+_OWN_ENGINE = object()                        # tier1(): use the tracker's own engine prior
 PROMO = {"q": chess.QUEEN, "r": chess.ROOK, "b": chess.BISHOP, "n": chess.KNIGHT}
 AR = np.arange(64)
 
@@ -106,7 +119,46 @@ def decide(board: chess.Board, probs: np.ndarray, promotion: str = "q", margin: 
 
 # --------------------------------------------------------------------------- Tier 1: logic recovery (pure)
 TIER1 = {"max_suspect": 2, "p_accept": 0.97, "margin": 3.0, "min_p_changed": 0.5, "engine_window": 3.0,
-         "engine_cap": 1.5, "engine_cp_per_nat": 200.0}
+         "engine_cap": 1.5, "engine_cp_per_nat": 200.0, "p_strong": 0.85, "delta_min_L": 6.0, "delta_ratio": 2.0}
+
+
+def front_square(sq: int, orientation: str = "black"):
+    """The square one rank TOWARD the camera on the same file (None off the board). The camera looks from behind the
+    `orientation` side (board.yaml, default black = behind rank 8), so a piece's head projects onto the square one rank
+    farther away: the piece on front_square(sq) overhangs sq (e.g. the g2 pawn over g1)."""
+    r = chess.square_rank(sq) + (1 if str(orientation).lower() == "black" else -1)
+    return chess.square(chess.square_file(sq), r) if 0 <= r < 8 else None
+
+
+def _arrival_squares(none_lab, obs, conf, move_labs, mover: int, orientation: str, p_strong: float) -> list:
+    """Squares empty in the last legal board that now read the side to move's colour with p >= p_strong, that some
+    legal move fills with that colour, and that are NOT behind a piece of that colour (whose head could be the
+    reading). Such a square makes 'no move' physically impossible."""
+    dest = np.zeros(64, bool)
+    for lab in move_labs:
+        dest |= (lab == mover) & (none_lab == 0)
+    out = []
+    for sq in np.where(dest & (obs == mover) & (conf >= p_strong))[0]:
+        f = front_square(int(sq), orientation)
+        if f is None or none_lab[f] != mover:
+            out.append(int(sq))
+    return out
+
+
+def strong_arrivals(board: chess.Board, probs: np.ndarray, orientation: str = "black",
+                    p_strong: float = TIER1["p_strong"]) -> list:
+    """Square indices that contradict 'no move' (see _arrival_squares): a 'no_change' read with any of them goes to
+    Tier 1 instead of being accepted."""
+    p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
+    p = p / p.sum(1, keepdims=True)
+    none_lab = labels_from_board(board)
+    labs = []
+    for mv in board.legal_moves:
+        b = board.copy(stack=False)
+        b.push(mv)
+        labs.append(labels_from_board(b))
+    mover = 1 if board.turn == chess.WHITE else 2
+    return _arrival_squares(none_lab, p.argmax(1), p.max(1), labs, mover, orientation, p_strong)
 
 
 def _softmax(x):
@@ -145,14 +197,60 @@ class StockfishPrior:
         self.engine.quit()
 
 
+def _delta_tiebreak(C, ruled_out, overhang, arrivals, none_lab, labs, names, delta, c):
+    """Every arrival-explaining move is ruled out by a vacated square that still reads strongly occupied (g1 under
+    the g2 pawn's head vs the untouched d1 / f2). The frame-to-frame patch delta against the last ACCEPTED board
+    separates them: the square a piece really left changed, the others did not. -> (keep, info, veto message)."""
+    delta = np.asarray(delta, float)
+    touched = np.zeros(64, bool)
+    for i in C:
+        touched |= labs[i] != none_lab
+    untouched = (none_lab != 0) & ~touched                     # occupied squares no candidate changes: noise floor
+    floor = float(np.median(delta[untouched])) if untouched.any() else 0.0
+    thr = max(c["delta_min_L"], c["delta_ratio"] * floor)
+    sq = chess.square_name
+    info = {"from_delta": {sq(v): round(float(delta[v]), 1) for i in C for v in ruled_out[i]},
+            "arrival_delta": {sq(a): round(float(delta[a]), 1) for a in arrivals},
+            "delta_floor": round(floor, 2), "delta_thr": round(thr, 2)}
+    still = [sq(a) for a in arrivals if delta[a] < thr]
+    if still:
+        return C, info, (f"arrival {still} unchanged since the last accepted board (delta < {thr:.1f}): "
+                         f"no piece arrived (persistent misread?)")
+    moved = [i for i in C if all(delta[v] >= thr for v in ruled_out[i])]
+    unclear = [i for i in C if i not in moved and any(delta[v] >= thr / 2 for v in ruled_out[i])]
+    if not moved:
+        return C, info, f"no from-square changed since the last accepted board (all delta < {thr:.1f}): phantom arrival?"
+    if len(moved) > 1 or unclear:
+        both = [names[i] for i in moved + unclear]
+        return C, info, f"from-squares of {both} all changed since the last accepted board: cannot tell which moved"
+    i = moved[0]
+    bare = [sq(v) for v in ruled_out[i] if v not in overhang[i]]
+    if bare:
+        return C, info, f"{bare} changed but still reads occupied with no piece in front of it (no overhang)"
+    info["delta_choice"] = names[i]
+    return [i], info, None
+
+
 def recover(board: chess.Board, probs: np.ndarray, outlier=None, promotion: str = "q", engine=None,
-            min_conf: float = 0.6, max_outliers: int = 4, **kw) -> dict:
+            min_conf: float = 0.6, max_outliers: int = 4, orientation: str = "black", delta=None, **kw) -> dict:
     """Tier 1. Scores EVERY legal move (+ no move) first, then masks the likelihood to the union U of squares that some
     legal move changes. A square outside U that disagrees with the last legal board cannot be explained by any legal
     move: it is a 'suspect' (finger, shadow, isolated misread) and no longer blocks acceptance (at most max_suspect).
     Posterior = softmax(masked score + engine prior). Accept the best candidate only with P >= p_accept, >= margin nats
     over the runner-up AND over no-move (or over the best move, for no-move), and p >= min_p_changed on every square it
-    changes. Otherwise type 'needs_verify' with disputed_squares (Tier 2) or 'occluded' (too many suspects)."""
+    changes. Otherwise type 'needs_verify' with disputed_squares (Tier 2) or 'occluded' (too many suspects).
+
+    Arrival rule (perspective overhang): if an empty square now reads the mover's colour with p >= p_strong (and is not
+    behind such a piece, see _arrival_squares), 'no move' is ruled out and only legal moves that fill every such
+    square compete. A square such a move vacates that still reads the colour of the piece now directly in front of it
+    (camera side) is overhang: it is exempt from min_p_changed, and a WEAK reading (p < p_strong) scores as
+    'empty or overhang'. A vacated square read occupied with p >= p_strong rules the move out unless every arrival-
+    explaining move is ruled out (then likelihood decides; a unique such move wins).
+
+    delta (optional, (64,) patch_delta vs the frame of the last accepted board): when EVERY arrival-explaining move is
+    ruled out, the one move whose vacated square visibly changed (>= max(delta_min_L, delta_ratio x median delta of
+    untouched occupied squares)) and sits behind a piece wins; no / several / partly changed from-squares, an
+    unchanged arrival square, or no overhang geometry -> needs_verify (this also vetoes the unique-move rule)."""
     c = {**TIER1, **kw}
     p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
     p = p / p.sum(1, keepdims=True)
@@ -170,10 +268,46 @@ def recover(board: chess.Board, probs: np.ndarray, outlier=None, promotion: str 
     names = ["none"] + [m.uci() for _, m, _ in cands]
     labs = [none_lab] + [lab for _, _, lab in cands]
     score = np.array([float(logp[U, lab[U]].sum()) for lab in labs])        # masked rescoring
+    # ---- arrival rule: a strong new piece on an empty square rules out 'no move'
+    mover = 1 if board.turn == chess.WHITE else 2
+    arrivals = _arrival_squares(none_lab, obs, conf, labs[1:], mover, orientation, c["p_strong"])
+    active = np.ones(len(labs), bool)
+    overhang = {}                                    # candidate index -> vacated squares explained by overhang
+    excluded = {}
+    delta_info, veto = {}, None
+    C = [i for i in range(1, len(labs)) if all(labs[i][a] == mover for a in arrivals)] if arrivals else []
+    if C:
+        arr_txt = ", ".join(f"{chess.square_name(a)} (p {conf[a]:.2f})" for a in arrivals)
+        excluded["none"] = f"new {CLASSES[mover]} piece on {arr_txt}"
+        ruled_out = {}
+        for i in C:
+            vac = np.where((none_lab != 0) & (labs[i] == 0))[0]
+            sh = []
+            for v in vac:
+                f = front_square(int(v), orientation)
+                X = labs[i][f] if f is not None else 0
+                if X != 0 and obs[v] == X:                               # reads the colour of the piece in front
+                    sh.append(int(v))
+                    if p[v, X] < c["p_strong"]:                          # weak reading: empty OR overhang
+                        score[i] += float(np.log(p[v, 0] + p[v, X]) - logp[v, 0])
+            overhang[i] = sh
+            strong = [int(v) for v in vac if obs[v] != 0 and conf[v] >= c["p_strong"]]
+            if strong:
+                ruled_out[i] = strong
+        keep = [i for i in C if i not in ruled_out] or C
+        if len(ruled_out) == len(C) and delta is not None:               # every candidate ruled out: patch delta
+            keep, delta_info, veto = _delta_tiebreak(C, ruled_out, overhang, arrivals, none_lab, labs, names, delta, c)
+        active[:] = False
+        active[keep] = True
+        for i in C:
+            if i not in keep:
+                excluded[names[i]] = "; ".join(
+                    f"{chess.square_name(v)} still reads {CLASSES[obs[v]]} (p {conf[v]:.2f})"
+                    + (f", unchanged (delta {float(delta[v]):.1f})" if delta_info else "") for v in ruled_out[i])
     prior = np.zeros(len(labs))
     engine_used = False
     order = np.argsort(-score)
-    mv_idx = [i for i in order if i > 0]
+    mv_idx = [i for i in order if i > 0 and active[i]]
     if engine is not None and len(mv_idx) >= 2 and score[mv_idx[0]] - score[mv_idx[1]] < c["engine_window"]:
         close = [i for i in mv_idx if score[mv_idx[0]] - score[i] < c["engine_window"]][:8]
         cp = engine(board, [cands[i - 1][1] for i in close])
@@ -184,39 +318,47 @@ def recover(board: chess.Board, probs: np.ndarray, outlier=None, promotion: str 
                     prior[i] = -min(c["engine_cap"], (best_cp - cp[names[i]]) / c["engine_cp_per_nat"])
             engine_used = True
     logit = score + prior
-    post = _softmax(logit)
-    order = np.argsort(-logit)
-    b, r = order[0], order[1]
-    best_move_logit = max(logit[i] for i in range(1, len(logit)))
+    act = np.where(active)[0]
+    post = np.zeros(len(labs))
+    post[act] = _softmax(logit[act])
+    order = act[np.argsort(-logit[act])]
+    b = order[0]
+    r = order[1] if len(order) > 1 else None
+    best_move_logit = max(logit[i] for i in act if i > 0) if any(i > 0 for i in act) else -np.inf
     top = [{"uci": names[i], "san": "no move" if i == 0 else board.san(cands[i - 1][1]),
             "posterior": round(float(post[i]), 4), "score": round(float(score[i] - score[0]), 2),
             "prior": round(float(prior[i]), 2)} for i in order[:4]]
     ev = {"recovered": "tier1", "posterior": round(float(post[b]), 4), "suspect_squares": suspects,
           "low_conf_squares": low, "top": top, "engine_prior": engine_used,
-          "margin_vs_next": round(float(logit[b] - logit[r]), 2)}
+          "margin_vs_next": round(float(logit[b] - logit[r]), 2) if r is not None else None}
+    if C:
+        ev.update(arrivals=[chess.square_name(a) for a in arrivals], excluded=excluded,
+                  overhang_squares=[chess.square_name(v) for v in overhang.get(b, [])], **delta_info)
     if len(suspects) > c["max_suspect"] or n_out > max_outliers:
         return dict(ev, type="occluded", message=f"{len(suspects)} squares no legal move explains "
                                                  f"(> {c['max_suspect']}): hand over the board / pieces knocked?")
     changed = np.where(labs[b] != none_lab)[0]
-    weak = [chess.square_name(i) for i in changed if p[i, labs[b][i]] < c["min_p_changed"]]
+    weak = [chess.square_name(i) for i in changed
+            if p[i, labs[b][i]] < c["min_p_changed"] and int(i) not in overhang.get(b, [])]
     if b == 0:
         ok = post[0] >= c["p_accept"] and logit[0] - best_move_logit >= c["margin"]
         if ok:
             return dict(ev, type="no_change")
     else:
         mv = cands[b - 1][1]
-        ok = (post[b] >= c["p_accept"] and logit[b] - logit[r] >= c["margin"] and logit[b] - logit[0] >= c["margin"]
-              and not weak)
+        ok = (post[b] >= c["p_accept"] and (r is None or logit[b] - logit[r] >= c["margin"])
+              and (not active[0] or logit[b] - logit[0] >= c["margin"]) and not weak and veto is None)
         if ok:
             return dict(ev, type="move", uci=mv.uci(), san=board.san(mv),
                         changed_squares=[chess.square_name(i) for i in changed],
                         promotion=chess.piece_symbol(mv.promotion) if mv.promotion else None)
     disputed = set(suspects) | set(low)
-    for i in [k for k in order if k > 0][:2]:
+    for i in [k for k in order if k > 0][:4 if C else 2]:      # arrival mode: every competing move's squares
         disputed |= {chess.square_name(j) for j in np.where(labs[i] != none_lab)[0]}
-    why = (f"weak squares {weak}" if weak else
+    why = (veto if veto else f"weak squares {weak}" if weak else
            f"P({top[0]['san']}) = {post[b]:.3f} < {c['p_accept']}" if post[b] < c["p_accept"] else
-           f"{top[0]['san']} only {logit[b] - logit[r]:.1f} nats over {top[1]['san']}")
+           f"{top[0]['san']} only {logit[b] - logit[r]:.1f} nats over {top[1]['san']}" if r is not None else
+           f"{top[0]['san']}: only {logit[b] - logit[0]:.1f} nats over no move")
     return dict(ev, type="needs_verify", disputed_squares=sorted(disputed, key=chess.parse_square), message=why)
 
 
@@ -265,7 +407,10 @@ class GameStateTracker:
     def __init__(self, classifier: SquareClassifier, projector, fen: str | None = None, promotion: str = "q",
                  log_dir: Path | None = None, stable_s: float = 1.0, motion_thr: float = 2.5, reeval_s: float = 3.0,
                  margin: float = 2.0, min_conf: float = 0.6, max_disagree: int = 4, save_frames: bool = True,
-                 engine=None, second_view: SecondView | None = None, return_tol_deg: float = 1.0):
+                 engine=None, second_view: SecondView | None = None, return_tol_deg: float = 1.0,
+                 settle_s: float = cvn.VISION_DEFAULTS["settle_s"],
+                 settle_frames: int = cvn.VISION_DEFAULTS["settle_frames"],
+                 settle_warn_s: float = cvn.VISION_DEFAULTS["settle_warn_s"]):
         self.clf, self.proj = classifier, projector
         self.engine, self.second_view, self.return_tol_deg = engine, second_view, return_tol_deg
         self.tier2_done = False             # at most one Tier-2 trip per stable board state (reset by human motion)
@@ -284,6 +429,14 @@ class GameStateTracker:
         self.last_event = None
         self.history: list = []
         self.n_eval = 0
+        self.ref_L, self.ref_fen = None, None   # patch_L of the last frame ACCEPTED as self.board (patch_delta reference)
+        self._proj_epoch = 0                    # bumped when the projection changes (references become invalid)
+        self.settle_s, self.settle_frames, self.settle_warn_s = float(settle_s), int(settle_frames), float(settle_warn_s)
+        self.settling = False                   # after 'occluded' / 'lighting_changed': wait for a clean window
+        self.settle_reason = None               # 'hand' / 'lighting'
+        self.settle_since = None                # when the settle period began
+        self.settle_t0, self.settle_n = None, 0  # start / length of the current clean-probe streak
+        self._settle_warned = False
         m = projector.board_mask(margin=0.25)
         self._mask_small = cv2.resize(m.astype(np.uint8), None, fx=0.25, fy=0.25, interpolation=cv2.INTER_NEAREST) > 0
         if log_dir:
@@ -302,11 +455,13 @@ class GameStateTracker:
     def set_fen(self, fen: str):
         self.board = chess.Board(fen)
         self.need_eval = True
+        self.ref_L, self.ref_fen = None, None
         self._log("set_fen", fen=fen)
 
     def undo(self):
         if self.board.move_stack:
             mv = self.board.pop()
+            self.ref_L, self.ref_fen = None, None
             self._log("undo", uci=mv.uci(), fen=self.board.fen())
             self.need_eval = False          # the physical board still shows the undone move until the human fixes it
 
@@ -333,11 +488,17 @@ class GameStateTracker:
             self.still_since = None
             self.need_eval = True
             self.tier2_done = False
-            self.status = f"motion ({mot:.1f}) - waiting for a still board"
+            self.settle_t0, self.settle_n = None, 0        # a hand (back) over the board restarts the clean streak
+            self.status = f"motion ({mot:.1f}) - waiting for a still board" + (" (settling)" if self.settling else "")
             return None
         if self.still_since is None:
             self.still_since = t
         still = t - self.still_since
+        if self.settling:
+            if still < self.stable_s:
+                self.status = f"settling ({self.settle_reason}): still {still:.1f}/{self.stable_s:.1f} s"
+                return None
+            return self._settle_probe(frame, t)
         due = self.need_eval or (self.last_eval_t is not None and t - self.last_eval_t >= self.reeval_s
                                  and self.last_event is not None and self.last_event["type"] not in ("move", "no_change"))
         if still < self.stable_s or not due:
@@ -346,26 +507,76 @@ class GameStateTracker:
             return None
         return self.evaluate(frame, t)
 
-    def evaluate(self, frame, t: float | None = None) -> dict:
-        """Read the board now (no stability gate) and apply a move if one is clearly explained."""
-        self.last_eval_t = time.monotonic() if t is None else t
-        self.need_eval = False
+    def _read(self, frame, engine=_OWN_ENGINE):
+        """classify + decide + Tier 1 -- no Tier 2, no FEN change, no logging. -> (res, delta, event, empty_hint)"""
         empty_hint = labels_from_board(self.board) == 0
         res = self.clf.classify(frame, self.proj, empty_hint=empty_hint)
+        delta = self.patch_delta(res)
         if res.get("photometric_ok", True):
             ev = decide(self.board, res["probs"], self.promotion, self.margin, self.min_conf, self.max_disagree,
                         res["outlier"])
             n_low = int((np.asarray(res["probs"]).max(1) < self.min_conf).sum())
-            if ev["type"] in ("ambiguous", "unexplained", "occluded") or (ev["type"] == "no_change" and 1 <= n_low <= 2):
-                ev = self.tier1(res)
-                if ev["type"] == "needs_verify":
-                    ev = self.tier2(ev, res, empty_hint)
+            if ev["type"] in ("ambiguous", "unexplained", "occluded") or (ev["type"] == "no_change" and (
+                    1 <= n_low <= 2 or strong_arrivals(self.board, res["probs"], self.orientation))):
+                ev = self.tier1(res, delta, engine=engine)
         else:   # lighting / exposure no longer matches the baseline: never infer a move from such a frame
             ev = {"type": "lighting_changed", "message": f"L*_now = {res['photometric_raw'][0]:.2f} x baseline "
                   f"{res['photometric_raw'][1]:+.1f}: restore the light or recalibrate"}
+        return res, delta, ev, empty_hint
+
+    def _settle_probe(self, frame, t: float):
+        """One settle-gate probe (see the module docstring, step 1b). Returns None, a single 'settle_timeout' reminder,
+        or -- once the clean window is complete -- the normal evaluate() event."""
+        res, _, ev, _ = self._read(frame, engine=None)     # cheap: no engine prior, no Tier 2, nothing logged
+        self.last_result = res                             # overlay shows the live reading
+        if ev["type"] in DIRTY:
+            self.settle_t0, self.settle_n = None, 0
+            self.settle_reason = "lighting" if ev["type"] == "lighting_changed" else "hand"
+            self.status = f"SETTLING ({self.settle_reason}): {ev.get('message', '')}"
+            waited = t - self.settle_since
+            if not self._settle_warned and waited >= self.settle_warn_s:
+                self._settle_warned = True
+                hint = ("restore the light, or run square_classifier.py --lock-camera (then --calibrate-empty + "
+                        "--calibrate-start if it reports a mismatch)" if ev["type"] == "lighting_changed" else
+                        "move the hand away / put knocked pieces back")
+                msg = f"board still not readable after {waited:.0f} s ({ev['type']}): {hint}"
+                self._log("settle_timeout", reason=ev["type"], message=msg, fen=self.board.fen())
+                return {"type": "settle_timeout", "reason": ev["type"], "message": msg, "fen": self.board.fen(),
+                        "fen_before": self.board.fen(), "ply": len(self.board.move_stack)}
+            return None
+        if self.settle_t0 is None:
+            self.settle_t0 = t
+        self.settle_n += 1
+        span = t - self.settle_t0
+        if self.settle_n < self.settle_frames or span < self.settle_s:
+            self.status = (f"settling ({self.settle_reason}): {self.settle_n}/{self.settle_frames} clean, "
+                           f"{span:.1f}/{self.settle_s:.1f} s")
+            return None
+        self._log("settled", reason=self.settle_reason, after_s=round(t - self.settle_since, 2), probes=self.settle_n)
+        self.settling = False
+        return self.evaluate(frame, t)
+
+    def _enter_settle(self, kind: str, t: float):
+        self.settling, self._settle_warned = True, False
+        self.settle_reason = "lighting" if kind == "lighting_changed" else "hand"
+        self.settle_since, self.settle_t0, self.settle_n = t, None, 0
+        self._log("settling", reason=kind, settle_s=self.settle_s, settle_frames=self.settle_frames)
+
+    def evaluate(self, frame, t: float | None = None) -> dict:
+        """Read the board now (no stability / settle gate) and apply a move if one is clearly explained."""
+        self.last_eval_t = time.monotonic() if t is None else t
+        self.need_eval = False
+        epoch = self._proj_epoch
+        res, delta, ev, empty_hint = self._read(frame)
+        if ev["type"] == "needs_verify":
+            ev = self.tier2(ev, res, empty_hint, delta)
         fen_before = self.board.fen()
         if ev["type"] == "move":
             self.board.push(chess.Move.from_uci(ev["uci"]))
+        accepted = ev["type"] == "move" or (ev["type"] == "no_change" and not ev.get("recovered")
+                                            and not np.any(res.get("outlier", False)))
+        if accepted and res.get("patch_L") is not None and self._proj_epoch == epoch:
+            self.ref_L, self.ref_fen = np.array(res["patch_L"], np.float32), self.board.fen()
         ev.update(fen_before=fen_before, fen=self.board.fen(), gain=round(res["gain"], 3), ply=len(self.board.move_stack))
         self.last_result, self.last_event = res, ev
         self.n_eval += 1
@@ -382,14 +593,31 @@ class GameStateTracker:
                 cv2.imwrite(str(self.log_dir / f"eval_{k:03d}.jpg"), self.overlay(frame))
         if ev["type"] != "no_change":
             self._log(ev["type"], **{k: v for k, v in ev.items() if k != "type"})
+        if ev["type"] in DIRTY:
+            if not self.settling:
+                self._enter_settle(ev["type"], self.last_eval_t)
+        elif accepted:
+            self.settling = False                       # e.g. an R read-now that saw a clean, accepted board
         return ev
 
     # ------------------------------------------------------------------ recovery
-    def tier1(self, res) -> dict:
-        return recover(self.board, res["probs"], res.get("outlier"), self.promotion, self.engine, self.min_conf,
-                       self.max_disagree)
+    @property
+    def orientation(self) -> str:
+        return str(getattr(self.proj, "orientation", "black"))
 
-    def tier2(self, ev1: dict, res: dict, empty_hint=None) -> dict:
+    def patch_delta(self, res):
+        """(64,) appearance change vs the frame of the last accepted board, or None (no / stale reference)."""
+        L = res.get("patch_L")
+        if L is None or self.ref_L is None or self.ref_fen != self.board.fen() or np.shape(L) != self.ref_L.shape:
+            return None
+        return patch_delta(L, self.ref_L)
+
+    def tier1(self, res, delta=None, engine=_OWN_ENGINE) -> dict:
+        eng = self.engine if engine is _OWN_ENGINE else engine
+        return recover(self.board, res["probs"], res.get("outlier"), self.promotion, eng, self.min_conf,
+                       self.max_disagree, orientation=self.orientation, delta=delta)
+
+    def tier2(self, ev1: dict, res: dict, empty_hint=None, delta=None) -> dict:
         """needs_verify -> second view (motion) or verify_manual; fused reading accepted only if it resolves to a legal
         outcome (decide or Tier 1), otherwise 'unresolved' and the FEN is kept."""
         disputed = ev1["disputed_squares"]
@@ -409,6 +637,8 @@ class GameStateTracker:
         if look.get("return_err_deg") is not None and look["return_err_deg"] > self.return_tol_deg:
             self.proj.invalidate(f"returned {look['return_err_deg']:.2f} deg from watch_pose "
                                  f"(> return_tol_deg {self.return_tol_deg})")
+            self._proj_epoch += 1                                  # watch patches no longer line up with ref_L
+            self.ref_L, self.ref_fen = None, None
         if look.get("result") is None:
             return dict(ev1, type="unresolved", tier2=info, message=look.get("skipped") or "no verify reading")
         r2 = look["result"]
@@ -417,8 +647,10 @@ class GameStateTracker:
         fused, used = fuse(res, r2, disputed)
         info.update(verify_used=used, disputed_squares=disputed)
         ev = decide(self.board, fused, self.promotion, self.margin, self.min_conf, self.max_disagree)
-        if ev["type"] not in ("move", "no_change"):
-            ev = recover(self.board, fused, None, self.promotion, self.engine, self.min_conf, self.max_disagree)
+        if ev["type"] not in ("move", "no_change") or (
+                ev["type"] == "no_change" and strong_arrivals(self.board, fused, self.orientation)):
+            ev = recover(self.board, fused, None, self.promotion, self.engine, self.min_conf, self.max_disagree,
+                         orientation=self.orientation, delta=delta)
         if ev["type"] in ("move", "no_change"):
             res["probs"] = fused                                   # overlay shows the fused reading
             return dict(ev, recovered="tier2", tier2=info)
@@ -501,19 +733,33 @@ def run_live(args):
     if args.engine_prior:
         engine = StockfishPrior()
     od = cvn.out_dir("game")
-    cap, _ = cvn.open_vision_camera(size, clf.base.get("camera_controls") or None)
+    cap, cam = cvn.open_vision_camera(size, clf.base.get("camera_controls") or None)
     if mover is not None:
         proj_v = clf_v.projector(q6=poses["verify_pose"], size=size)
         second = SecondView(mover, lambda f, hint: clf_v.classify(f, proj_v, empty_hint=hint),
                             lambda: cvn.average_frames(cap, 5)[0], tol_deg=float(mcfg["tol_deg"]))
+    vcfg = cvn.vision_cfg()
     tr = GameStateTracker(clf, proj, fen=args.fen, promotion=args.promotion, log_dir=od, engine=engine,
-                          second_view=second, return_tol_deg=float(cvn.motion_cfg()["return_tol_deg"]))
+                          second_view=second, return_tol_deg=float(cvn.motion_cfg()["return_tol_deg"]),
+                          settle_s=float(vcfg["settle_s"]), settle_frames=int(vcfg["settle_frames"]),
+                          settle_warn_s=float(vcfg["settle_warn_s"]))
+    tr._log("camera", **cvn.camera_controls_to_store(cam))
+    first, _ = cvn.average_frames(cap, 3)                # start-up check: does the camera still match the baseline?
+    r0 = clf.classify(first, proj, empty_hint=labels_from_board(tr.board) == 0)
+    ok0, msg0 = photometric_match(r0["photometric_raw"])
+    tr._log("camera_check", photometric_raw=r0["photometric_raw"], ok=ok0)
+    if not ok0:
+        print(f"\n*** WARNING: camera brightness differs from the empty-board baseline: {msg0}\n    (hands off the board "
+              f"for this check). Moves may be missed or the tracker may report lighting_changed. Run "
+              f"square_classifier.py --lock-camera; if it still reports a mismatch, --calibrate-empty + "
+              f"--calibrate-start.\n", flush=True)
     win = "Phase 3 game-state tracker (Q quit, U undo, P promotion, R read now)"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win, 1280, 720)
     print(f"joints ({qsrc}); Tier 2: {'MOTION (watch <-> verify)' if second else 'verify_manual'}; engine prior: "
           f"{'on' if engine else 'off'}; logging to {common.rel(od)}\n{tr.board}", flush=True)
     order = "qrbn"
+    last_line, was_settling = None, False
     try:
         while True:
             ok, frame = cap.read()
@@ -522,10 +768,17 @@ def run_live(args):
             ev = tr.observe(frame)
             if ev and ev["type"] != "no_change":
                 extra = f" disputed {ev['disputed_squares']}" if ev.get("disputed_squares") else ""
-                print(f"[{ev['type']}{'/' + ev['recovered'] if ev.get('recovered') else ''}] {ev.get('san', '')} "
-                      f"{ev.get('message', '')}{extra}  fen {ev['fen']}", flush=True)
+                line = (f"[{ev['type']}{'/' + ev['recovered'] if ev.get('recovered') else ''}] {ev.get('san', '')} "
+                        f"{ev.get('message', '')}{extra}  fen {ev['fen']}")
+                if line != last_line or ev["type"] == "move":     # no console spam from identical re-reads
+                    print(line, flush=True)
+                last_line = line
                 if ev["type"] == "move":
                     print(tr.board, flush=True)
+            if tr.settling and not was_settling:
+                print(f"[settling] {tr.settle_reason}: waiting for >= {tr.settle_s:.1f} s of clean frames "
+                      f"(no moves / verify_manual until then)", flush=True)
+            was_settling = tr.settling
             cv2.imshow(win, tr.overlay(frame))
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):

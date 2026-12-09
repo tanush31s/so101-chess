@@ -7,13 +7,24 @@ Calibration (two snapshots at the watch pose; no motion):
                                           board-plane-rectified Lab patch (perspective-free), its gradient energy and the
                                           light / dark square type, plus the projector state (H), the locked camera
                                           controls and the joints -> custom/config/empty_board_baseline.json (+ .npz).
+                                          Camera: manual exposure / WB locked flags-first (camera.yaml vision_controls,
+                                          mode fixed: exposure 210; auto_then_lock: AE / AWB settle on the cleared
+                                          board first), read back + verified (NOT SAVED if they do not read back,
+                                          unless --force); every later open re-applies the stored record.
   2. --calibrate-start                    STARTING position = labelled training data (ranks 1-2 white, 7-8 black, 3-6
                                           empty; ~8 white + 8 black + 16 empty examples per square type per frame).
                                           A Gaussian naive-Bayes model per square type (light / dark) is fitted, so the
                                           hard cases (white on light, black on dark) get their own statistics.
+                                          Refused when the frames do not match the empty baseline photometrically
+                                          (|gain-1| > 0.10 or |offset| > 5 L*): exposure / light changed in between.
+                                          Empty gate (a square matching its empty baseline is '.'): fitted on training
+                                          empties the model also reads as empty (overlap squares such as d6 / f6 are
+                                          left out), and disabled per square type if any start piece would pass it.
 Use:
   --test [--image f.png]                  classify one frame: ASCII board + confidences + overlay
   --train-from DIR                        re-run both calibrations offline from a saved calibration directory
+  --lock-camera                           re-lock the baseline's own camera controls, read them back + verify, check the
+                                          cleared board still matches the baseline, store the complete control record
 
 Features (per square, on its 32 x 32 rectified patch, after a robust global brightness gain vs the baseline; every
 difference is shift-tolerant: a pixel is compared with the best-matching baseline pixel within +-SHIFT_PX, so a sheet
@@ -62,6 +73,9 @@ CLIP_U8 = 253          # a pixel with any BGR channel >= this is sensor-clipped:
                        # (NOT an L* threshold: with a raised gamma, unclipped light squares legitimately exceed L* 95)
 GAIN_BOUNDS = (0.65, 1.35)   # photometric gain limits; outside them the frame is NOT comparable with the baseline
 OFFSET_BOUND = 8.0     # |offset| limit (L* units)
+MATCH_GAIN_TOL = 0.10  # |gain - 1| above this: the camera / light no longer matches the empty-board baseline
+MATCH_OFFSET_TOL = 5.0 # |offset| above this (L*): same (calibrate-start / lock-camera / tracker start-up check)
+PHOTOMETRIC_FIT = "per_colour_lts"   # recorded in the baseline: features were normalised with this fit
 GATE_MARGIN = 1.3      # empty gate = 1.3 x the largest value seen on training empties of the same square type
 GATE_FEATURES = ("d_core", "frac_core", "edge_frac", "d_grad")   # colour AND edge/gradient similarity to the baseline
 GATE_FLOORS = {"d_core": 1.5, "frac_core": 0.02, "edge_frac": 0.03, "d_grad": 0.15}
@@ -118,8 +132,35 @@ def _core_mask(n=N, margin=MARGIN, inset=CORE_INSET) -> np.ndarray:
 CORE = _core_mask()
 
 
+def patch_delta(L_now: np.ndarray, L_ref: np.ndarray, shift: int = SHIFT_PX) -> np.ndarray:
+    """Per-square appearance change between two (64, N, N) photometrically normalised L* patch stacks (classify()'s
+    patch_L): mean over the CORE of the per-pixel smallest |L_now - L_ref| within +-shift rectified px (paper creep /
+    sub-pixel arm settle, as the baseline differencing). (64,) in L* units: ~0-2 for an untouched square, large where a
+    piece arrived or left. Static overhang (a pawn head on the square behind it) is in both frames and cancels."""
+    now = np.asarray(L_now, np.float32)
+    ref = np.asarray(L_ref, np.float32)
+    best = None
+    for dy in range(-shift, shift + 1):
+        for dx in range(-shift, shift + 1):
+            d = np.abs(now - np.roll(ref, (dy, dx), axis=(1, 2)))       # CORE is inset > shift: no wrap-around
+            best = d if best is None else np.minimum(best, d)
+    return best[:, CORE].mean(1).astype(np.float64)
+
+
 class CalibrationMismatch(RuntimeError):
     """Start-position frames cannot be compared with the empty-board baseline (light / exposure changed)."""
+
+
+def photometric_match(raw) -> tuple[bool, str]:
+    """Does a raw photometric fit (L*_now = gain * L*_baseline + offset) say the camera still matches the baseline?
+    Tighter than GAIN_BOUNDS / OFFSET_BOUND (which only decide whether a frame can be read at all)."""
+    a, b = (float(raw[0]), float(raw[1])) if raw is not None else (float("nan"), float("nan"))
+    if not (np.isfinite(a) and np.isfinite(b)):
+        return False, "no photometric fit (too few usable empty squares)"
+    ok = abs(a - 1.0) <= MATCH_GAIN_TOL and abs(b) <= MATCH_OFFSET_TOL
+    msg = (f"L*_now = {a:.3f} x L*_baseline {b:+.1f} (match needs |gain-1| <= {MATCH_GAIN_TOL}, "
+           f"|offset| <= {MATCH_OFFSET_TOL})")
+    return ok, msg
 
 
 class SquareClassifier:
@@ -139,6 +180,10 @@ class SquareClassifier:
         arrays = dict(np.load(npz)) if npz.exists() else {}
         clf = cls(base, arrays)
         clf.check_capture()
+        if base.get("photometric_fit") != PHOTOMETRIC_FIT:
+            print(f"WARNING: {common.rel(path)} was built with an older photometric fit (now '{PHOTOMETRIC_FIT}'): its "
+                  f"features no longer match. Re-capture (--calibrate-empty, --calibrate-start) or retrain from its "
+                  f"frames: --train-from {base.get('source') or 'custom/vision/output/calib_<ts>'}", flush=True)
         return clf
 
     def save(self, path: Path | None = None, pose: str | None = None):
@@ -212,6 +257,7 @@ class SquareClassifier:
         thr = self.arr["base_gmag_mean"] + np.maximum(2 * self.arr["base_gmag_std"], EDGE_FLOOR)
         edge_frac = (_grad_mag(lab[..., 0])[:, CORE] > thr[:, None]).mean(1)
         self.last_gain, self.last_offset, self.last_photometric_raw = gain, offset, raw
+        self.last_L = lab[..., 0].astype(np.float32)                    # normalised L* patches (patch_delta)
         return np.column_stack([d_core, d_full, frac_core, d_grad, dL_core, L_chg, C_chg,
                                 p90_L_diff, edge_frac]).astype(np.float64)
 
@@ -233,21 +279,32 @@ class SquareClassifier:
             return 1.0, 0.0, (float("nan"), float("nan"))
         x = np.array([np.median(base_L[i][ok[i]]) for i in np.where(use)[0]])
         y = np.array([np.median(cur_L[i][ok[i]]) for i in np.where(use)[0]])
+        light = LIGHT[np.where(use)[0]]
+        groups = [np.where(light)[0], np.where(~light)[0]]
+        two = all(len(g) >= 2 for g in groups)             # both square colours usable -> gain AND offset determined
         def fit(sel):
             if sel.sum() < 4 or np.ptp(x[sel]) < 10:         # one cluster only: gain-only fit through the origin
                 return float(np.median(y[sel] / np.maximum(x[sel], 1.0))), 0.0
             a_, b_ = np.polyfit(x[sel], y[sel], 1)
             return float(a_), float(b_)
+        def lts(r):
+            """the best ~40 % of EACH square colour (a plain global trim can converge on one colour only, which pins
+            the offset to 0 and lets the raw fit jump between (0.73, 0) and (0.91, -8) for the same light)"""
+            sel = np.zeros(len(x), bool)
+            for g in (groups if two else [np.arange(len(x))]):
+                sel[g[np.argsort(r[g])[:max(2 if two else 4, int(0.4 * len(g)))]]] = True
+            return sel
         # least-trimmed squares, seeded with the robust median ratio: pieces can cover up to half of each square
         # colour (start position, no empty hint), which breaks plain least squares + MAD rejection
         a, b = float(np.median(y / np.maximum(x, 1.0))), 0.0
-        h = max(4, int(0.4 * len(x)))
         for _ in range(5):
-            sel = np.zeros(len(x), bool)
-            sel[np.argsort(np.abs(y - (a * x + b)))[:h]] = True
+            sel = lts(np.abs(y - (a * x + b)))
             a, b = fit(sel)
         r = np.abs(y - (a * x + b))
-        sel = r <= max(3.0 * 1.4826 * np.median(r[np.argsort(r)[:h]]), 1.5)
+        core = lts(r)
+        sel = r <= max(3.0 * 1.4826 * np.median(r[core]), 1.5)
+        if two and not all(sel[g].any() for g in groups):
+            sel |= core                                      # keep both colours in the final inlier set
         a, b = fit(sel)
         raw = (float(a), float(b))
         return float(np.clip(a, *GAIN_BOUNDS)), float(np.clip(b, -OFFSET_BOUND, OFFSET_BOUND)), raw
@@ -287,7 +344,9 @@ class SquareClassifier:
                     "base_lab_pad": lab_pad.astype(np.float32), "base_clip": base_clip}
         self.base = {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "source": source,
                      "size": list(projector.size), "capture": common.capture_tag(projector.size),
-                     "projector": projector.to_dict(), "camera_controls": locked or {},
+                     "projector": projector.to_dict(),
+                     "camera_controls": cvn.camera_controls_to_store(locked) if locked else {},
+                     "photometric_fit": PHOTOMETRIC_FIT,
                      "patch": {"n": N, "margin": MARGIN, "core_inset": CORE_INSET, "de_tau": DE_TAU, "edge_floor": EDGE_FLOOR, "shift_px": SHIFT_PX},
                      "square_type": {SQUARES[i][0]: ("light" if LIGHT[i] else "dark") for i in range(64)},
                      "square_L": {SQUARES[i][0]: round(float(L_sq[i]), 2) for i in range(64)},
@@ -298,8 +357,9 @@ class SquareClassifier:
               f"{np.mean(L_sq[~LIGHT]):.1f}, projection {'refined: ' + str(projector.refine_source) if projector.h_valid() else 'FK'}",
               flush=True)
 
-    def calibrate_start(self, frames, projector: BoardProjector, board: chess.Board | None = None):
-        """Train on frames of a KNOWN position (default: the starting position)."""
+    def calibrate_start(self, frames, projector: BoardProjector, board: chess.Board | None = None, strict: bool = True):
+        """Train on frames of a KNOWN position (default: the starting position). strict: the frames must match the
+        empty-board baseline photometrically (photometric_match), else CalibrationMismatch (--force: warning only)."""
         y = labels_from_board(board or chess.Board())
         empty_hint = y == 0
         Xs = []
@@ -312,6 +372,14 @@ class SquareClassifier:
                     f"L*_now = {a:.2f} x L*_baseline {b:+.1f} (allowed gain {GAIN_BOUNDS}, |offset| <= {OFFSET_BOUND}).\n"
                     f"The lighting or exposure changed between --calibrate-empty and --calibrate-start. Keep the "
                     f"light and camera.yaml exposure fixed and re-run BOTH --calibrate-empty and --calibrate-start.")
+            ok, msg = photometric_match(self.last_photometric_raw)
+            if not ok:
+                text = (f"the camera brightness does not match the empty-board baseline: {msg}.\nThe exposure or the "
+                        f"light changed since --calibrate-empty (or the controls did not lock: check its readback). Run "
+                        f"--lock-camera, or re-run BOTH --calibrate-empty and --calibrate-start.")
+                if strict:
+                    raise CalibrationMismatch(text)
+                print(f"WARNING (--force): {text}", flush=True)
         self.arr["start_feats"] = np.stack(Xs)
         self.arr["start_labels"] = y
         self.fit()
@@ -332,12 +400,14 @@ class SquareClassifier:
         if wrong:
             print(f"  misread: {wrong}", flush=True)
         gate = self.base.get("empty_gate", {})
+        if gate.get("excluded_empties"):
+            print(f"  empty gate: training empties read as pieces (overlap / shadow), left out of its thresholds: "
+                  f"{gate['excluded_empties']}", flush=True)
         for tname in ("light", "dark"):
             g = gate.get(tname, {})
             thr = ", ".join(f"{k} <= {v:.3f}" for k, v in g.get("thresholds", {}).items())
-            state = "ON " if g.get("enabled") else "OFF (training empties do not match the baseline)"
-            print(f"  empty gate {tname:5s} {state}: {thr}"
-                  + (f"; pieces under it: {g['pieces_under_gate']}" if g.get("pieces_under_gate") else ""), flush=True)
+            state = "ON " if g.get("enabled") else f"OFF ({g.get('disabled_reason') or 'disabled'})"
+            print(f"  empty gate {tname:5s} {state}: {thr}", flush=True)
             if abs(g.get("empty_dL_median", 0)) > DRIFT_WARN_L:
                 print(f"  WARNING: empty {tname} squares are {g['empty_dL_median']:+.1f} L* vs the empty-board frames: "
                       f"the light / clipping changed between the two captures (lower exposure or gain so light squares "
@@ -386,27 +456,50 @@ class SquareClassifier:
             model = self._fit_model(Xs, y, exclude)
         return model, exclude
 
-    def _fit_gate(self, Xs, y) -> dict:
+    def _fit_gate(self, Xs, y, model=None) -> dict:
+        """Empty-gate thresholds per square type from that type's training empties x GATE_MARGIN, with two guards
+        so the gate can never turn a real piece into '.':
+          1. Stage-1 screen (model given): a nominally empty training square the naive-Bayes model does NOT read as
+             empty in some frame is contaminated -- perspective overlap of a rank-7 piece onto rank 6 (d6 / f6 / h6
+             on the floor sheet), a shadow -- and is left out of the statistics (it would stretch the thresholds).
+          2. The gate of a square type is DISABLED when any start-position piece of that type would pass it in any
+             training frame (pieces_under_gate non-empty); the naive-Bayes model alone then decides those squares."""
         idx = {f: FEATURES.index(f) for f in GATE_FEATURES + ("dL_core",)}
         Xs = np.stack(Xs)                                          # (k, 64, F)
-        gate = {"features": list(GATE_FEATURES), "margin": GATE_MARGIN}
+        bad = np.zeros(64, bool)
+        if model is not None:
+            for X in Xs:
+                bad |= (self._proba(model, X).argmax(1) != 0) & (y == 0)
+        gate = {"features": list(GATE_FEATURES), "margin": GATE_MARGIN,
+                "excluded_empties": sorted(SQUARES[i][0] for i in np.where(bad)[0])}
         for t, tname in ((True, "light"), (False, "dark")):
-            E = [Xs[:, (y == 0) & (LIGHT == t)].reshape(-1, len(FEATURES))]
+            use = (y == 0) & (LIGHT == t) & ~bad
+            E = [Xs[:, use].reshape(-1, len(FEATURES))]
             if "empty_feats" in self.arr:
                 E.append(self.arr["empty_feats"][:, LIGHT == t].reshape(-1, len(FEATURES)))
             E = np.concatenate(E)
+            if len(E) == 0:
+                gate[tname] = {"enabled": False, "thresholds": {}, "empty_dL_median": 0.0, "pieces_under_gate": [],
+                               "disabled_reason": "no clean training empties of this square type"}
+                continue
             thr = {}
             for f in GATE_FEATURES:
                 m = float(E[:, idx[f]].max())
                 thr[f] = max(m * GATE_MARGIN if m > 0 else m + abs(m) * (GATE_MARGIN - 1), m + 1e-6, GATE_FLOORS[f])
-            drift = float(np.median(Xs[:, (y == 0) & (LIGHT == t), idx["dL_core"]]))
-            enabled = thr["frac_core"] <= GATE_MAX_FRAC
+            drift = float(np.median(Xs[:, use, idx["dL_core"]])) if use.any() else 0.0
             occ = (y != 0) & (LIGHT == t)
             under = np.ones(Xs[:, occ].shape[:2], bool)
             for f in GATE_FEATURES:
                 under &= Xs[:, occ, idx[f]] <= thr[f]
-            gate[tname] = {"enabled": bool(enabled), "thresholds": thr, "empty_dL_median": round(drift, 2),
-                           "pieces_under_gate": sorted({SQUARES[i][0] for i in np.where(occ)[0][under.any(0)]})}
+            pieces = sorted({SQUARES[i][0] for i in np.where(occ)[0][under.any(0)]})
+            why = []                                     # every cause is reported, not just the first
+            if pieces:
+                why.append(f"start-position pieces {pieces} would pass it (would be overwritten to empty)")
+            if thr["frac_core"] > GATE_MAX_FRAC:
+                why.append(f"frac_core gate {thr['frac_core']:.3f} > {GATE_MAX_FRAC}: training empties do not "
+                           f"match the baseline")
+            gate[tname] = {"enabled": not why, "thresholds": thr, "empty_dL_median": round(drift, 2),
+                           "pieces_under_gate": pieces, "disabled_reason": "; ".join(why) or None}
         return gate
 
     def gate_mask(self, X) -> np.ndarray:
@@ -431,7 +524,7 @@ class SquareClassifier:
         # empty gate: a square whose patch matches its baseline in colour (d_core, frac_core) AND in structure
         # (edge_frac, d_grad) is EMPTY, whatever the naive-Bayes model says. Thresholds per square type (light / dark)
         # from that type's training empties (start-frame ranks 3-6 + the empty-board frames) x GATE_MARGIN.
-        self.base["empty_gate"] = self._fit_gate(Xs, y)
+        self.base["empty_gate"] = self._fit_gate(Xs, y, self.base["model"])
 
     @staticmethod
     def _loglik(model, X):
@@ -453,7 +546,8 @@ class SquareClassifier:
         return self._proba(self.base["model"], X)
 
     def classify(self, frame, projector, empty_hint=None) -> dict:
-        """-> {probs (64, 3), states [64], conf [64], outlier [64], per_square {sq: {...}}, gain}"""
+        """-> {probs (64, 3), states [64], conf [64], outlier [64], per_square {sq: {...}}, gain,
+        patch_L (64, N, N) photometrically normalised L* patches (frame-to-frame patch_delta)}"""
         if not self.trained:
             raise SystemExit("classifier not trained: run --calibrate-start")
         self.check_compatible()
@@ -472,7 +566,7 @@ class SquareClassifier:
                                "outlier": bool(outlier[i]), "empty_gate": bool(gated[i])} for i in range(64)}
         a, b = self.last_photometric_raw
         return {"probs": p, "states": states, "conf": conf, "outlier": outlier, "per_square": per,
-                "features": X, "gain": self.last_gain, "offset": self.last_offset,
+                "features": X, "patch_L": self.last_L, "gain": self.last_gain, "offset": self.last_offset,
                 "photometric_ok": bool(GAIN_BOUNDS[0] <= a <= GAIN_BOUNDS[1] and abs(b) <= OFFSET_BOUND),
                 "photometric_raw": [round(a, 3), round(b, 2)]}
 
@@ -584,18 +678,24 @@ def cmd_calibrate_empty(args):
         if not qsrc.startswith("follower"):
             raise SystemExit("--save-pose needs a live read-only joint read (drop --no-serial; free the port)")
         cvn.save_pose(args.pose, q6, "square_classifier.py --calibrate-empty --save-pose")
-    cap, locked = cvn.open_vision_camera(size)
+    input("EMPTY the board completely (no pieces, no hands), then press Enter... ")
+    cap, locked = cvn.open_vision_camera(size)          # camera.yaml vision_controls -> manual lock + readback
     try:
-        input("EMPTY the board completely (no pieces, no hands), then press Enter... ")
         med, frames = cvn.average_frames(cap, args.frames)
     finally:
         cap.release()
+    if not locked.get("verified", False):
+        msg = f"camera controls did not lock (readback: {locked.get('problems')})"
+        if not args.force:
+            raise SystemExit(f"NOT SAVED: {msg}; fix the camera (v4l2-ctl -l) and re-run, or pass --force")
+        print(f"WARNING (--force): {msg}", flush=True)
     od = cvn.out_dir("calib")
     for k, f in enumerate(frames):
         cv2.imwrite(str(od / f"empty_{k:02d}.png"), f)
     proj = _projector_for_calibration(med, q6, size, args.click_refine)
     cv2.imwrite(str(od / "projection.jpg"), proj.draw(med))
-    (od / "meta.json").write_text(json.dumps({"projector": proj.to_dict(), "camera_controls": locked,
+    (od / "meta.json").write_text(json.dumps({"projector": proj.to_dict(),
+                                              "camera_controls": cvn.camera_controls_to_store(locked),
                                               "capture": common.capture_tag(size),
                                               "joints_source": qsrc, "pose": args.pose}, indent=2))
     pf = preflight(med, proj)
@@ -626,7 +726,7 @@ def cmd_calibrate_start(args):
     for k, f in enumerate(frames):
         cv2.imwrite(str(od / f"start_{k:02d}.png"), f)
     try:
-        clf.calibrate_start(frames, proj)
+        clf.calibrate_start(frames, proj, strict=not args.force)
     except CalibrationMismatch as e:
         raise SystemExit(f"NOT SAVED: {e}\n(frames kept in {common.rel(od)})")
     res = clf.classify(frames[-1], proj, empty_hint=start_labels() == 0)
@@ -656,6 +756,9 @@ def cmd_test(args):
     if not res["photometric_ok"]:
         print("WARNING: lighting / exposure differs from the empty-board baseline beyond the allowed range: "
               "results are unreliable; recalibrate (--calibrate-empty, then --calibrate-start)")
+    elif not photometric_match(res["photometric_raw"])[0]:
+        print(f"WARNING: camera brightness drifted from the baseline ({photometric_match(res['photometric_raw'])[1]}): "
+              f"run --lock-camera; if it still fails, --calibrate-empty + --calibrate-start")
     gated = [n for n, d in res["per_square"].items() if d["empty_gate"]]
     print(f"{len(gated)} squares matched their empty baseline (empty gate)")
     od = cvn.out_dir("classify")
@@ -663,6 +766,47 @@ def cmd_test(args):
     cv2.imwrite(str(od / "classified.jpg"), draw_states(frame, proj, res))
     (od / "result.json").write_text(json.dumps(res["per_square"], indent=1))
     print(f"overlay: {common.rel(od / 'classified.jpg')}")
+
+
+def cmd_lock_camera(args):
+    """Re-lock the baseline's OWN camera controls (manual flags first), read everything back, verify, check on the
+    cleared board that the image still matches the baseline photometrically, and store the complete control record
+    (incl. brightness / contrast / gamma / backlight read back) in the baseline. The board is not recalibrated."""
+    clf = SquareClassifier.load(pose=args.pose)
+    want = clf.base.get("camera_controls") or {}
+    if not any(want.get(k) is not None for k in cvn.LOCK_ORDER):
+        raise SystemExit(f"{common.rel(cvn.baseline_path(args.pose))} has no camera_controls: run --calibrate-empty")
+    size = tuple(clf.base["size"])
+    q6, qsrc = cvn.get_joints(args.no_serial, pose=args.pose)
+    proj = clf.projector(q6=q6, size=size)
+    if clf.base["projector"].get("H") is not None and not proj.h_valid():
+        print("WARNING: the arm is not at the calibrated pose: the photometric check may be off", flush=True)
+    input("CLEAR the board (no pieces, no hands), then press Enter... ")
+    cap, got = cvn.open_vision_camera(size, want)
+    try:
+        med, _ = cvn.average_frames(cap, args.frames)
+    finally:
+        cap.release()
+    res = clf.classify(med, proj, empty_hint=np.ones(64, bool))
+    match, msg = photometric_match(res["photometric_raw"])
+    print(f"camera readback: {'OK' if got.get('verified') else 'MISMATCH ' + str(got.get('problems'))}\n"
+          f"photometric check vs the baseline (cleared board): {msg} -> {'OK' if match else 'MISMATCH'}", flush=True)
+    failed = []
+    if not got.get("verified", False):
+        failed.append(f"the camera did not accept the locked values ({got.get('problems')})")
+    if not match:
+        failed.append("the image no longer matches the empty-board baseline (light or exposure changed since it was "
+                      "captured): re-run BOTH --calibrate-empty and --calibrate-start")
+    if failed and not args.force:
+        raise SystemExit("NOT SAVED: " + "; ".join(failed))
+    for f in failed:
+        print(f"WARNING (--force): {f}", flush=True)
+    rec = cvn.camera_controls_to_store(got)
+    rec.update(locked_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+               photometric_check={"raw": res["photometric_raw"], "ok": bool(match)})
+    clf.base["camera_controls"] = rec
+    clf.save(pose=args.pose)
+    print(f"camera_controls: {rec}", flush=True)
 
 
 def cmd_train_from(args):
@@ -686,7 +830,7 @@ def cmd_train_from(args):
     clf.base.update(pose=pose, preflight=pf)
     if start:
         try:
-            clf.calibrate_start(start, proj)
+            clf.calibrate_start(start, proj, strict=not args.force)
         except CalibrationMismatch as e:
             raise SystemExit(f"NOT SAVED: {e}")
     clf.save(pose=pose)
@@ -699,6 +843,8 @@ def main():
     g.add_argument("--calibrate-start", action="store_true")
     g.add_argument("--test", action="store_true")
     g.add_argument("--train-from", metavar="DIR")
+    g.add_argument("--lock-camera", action="store_true", help="re-lock the baseline's camera controls (manual "
+                   "exposure / WB, read back + verified) and store the complete record; no board recalibration")
     ap.add_argument("--click-refine", action="store_true", help="with --calibrate-empty: click the 4 outer corners "
                                                                  "if the 7x7 auto-detection fails")
     ap.add_argument("--image", help="with --test: classify a saved frame")
@@ -708,7 +854,8 @@ def main():
     ap.add_argument("--pose", default="watch_pose", help="poses.yaml entry; selects empty_board_baseline[_<pose>].json")
     ap.add_argument("--save-pose", action="store_true", help="--calibrate-empty: store the read-only joint read as "
                                                               "poses.yaml:POSE")
-    ap.add_argument("--force", action="store_true", help="save even if the pre-flight checks fail")
+    ap.add_argument("--force", action="store_true", help="save even if the pre-flight / camera-lock / photometric "
+                                                          "checks fail")
     args = ap.parse_args()
     if args.calibrate_empty:
         cmd_calibrate_empty(args)
@@ -716,6 +863,8 @@ def main():
         cmd_calibrate_start(args)
     elif args.test:
         cmd_test(args)
+    elif args.lock_camera:
+        cmd_lock_camera(args)
     else:
         cmd_train_from(args)
 

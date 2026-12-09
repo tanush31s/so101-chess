@@ -104,6 +104,16 @@ def motion_cfg() -> dict:
     return {**DEFAULT_MOTION, **(load_poses().get("motion") or {})}
 
 
+# tracker settle gate after an 'occluded' / 'lighting_changed' read: >= settle_frames consecutive clean probes spanning
+# >= settle_s before a move may be accepted or verify_manual / Tier 2 may fire; one reminder after settle_warn_s
+VISION_DEFAULTS = {"settle_s": 0.8, "settle_frames": 5, "settle_warn_s": 10.0}
+
+
+def vision_cfg() -> dict:
+    """VISION_DEFAULTS overridden by the optional `vision:` block of custom/config/camera.yaml."""
+    return {**VISION_DEFAULTS, **(common.camera_cfg().get("vision") or {})}
+
+
 def load_watch_pose() -> dict:
     return load_pose("watch_pose")
 
@@ -136,8 +146,24 @@ def get_joints(no_serial: bool = False, pose: str = "watch_pose") -> tuple[np.nd
 
 
 # --------------------------------------------------------------------------- camera controls
+# V4L2 control name -> OpenCV property (OpenCV's V4L2 backend passes raw driver values: no range normalisation)
+CV_PROP = {"auto_exposure": cv2.CAP_PROP_AUTO_EXPOSURE, "exposure_time_absolute": cv2.CAP_PROP_EXPOSURE,
+           "gain": cv2.CAP_PROP_GAIN, "white_balance_automatic": cv2.CAP_PROP_AUTO_WB,
+           "white_balance_temperature": cv2.CAP_PROP_WB_TEMPERATURE, "brightness": cv2.CAP_PROP_BRIGHTNESS,
+           "contrast": cv2.CAP_PROP_CONTRAST, "gamma": cv2.CAP_PROP_GAMMA,
+           "backlight_compensation": cv2.CAP_PROP_BACKLIGHT}
+MANUAL_FLAGS = {"auto_exposure": 1, "white_balance_automatic": 0}   # V4L2 auto_exposure: 1 = manual, 3 = aperture prio
+AE_MANUAL_ALT = 0.25          # the other OpenCV spelling of "manual exposure" (DirectShow-style backends)
+AE_AUTO = 3
+# numeric values, applied AFTER the manual flags (a UVC camera ignores / rejects manual values while auto is on)
+LOCK_ORDER = ("exposure_time_absolute", "gain", "white_balance_temperature", "brightness", "contrast", "gamma",
+              "backlight_compensation")
+CONTROL_KEYS = tuple(MANUAL_FLAGS) + LOCK_ORDER
+
+
 def get_controls(dev: str, names) -> dict:
-    if not shutil.which("v4l2-ctl"):
+    """v4l2-ctl readback {name: int} ({} when v4l2-ctl is missing)."""
+    if not dev or not shutil.which("v4l2-ctl"):
         return {}
     r = subprocess.run(["v4l2-ctl", "-d", dev, "-C", ",".join(names)], capture_output=True, text=True)
     out = {}
@@ -146,6 +172,87 @@ def get_controls(dev: str, names) -> dict:
         if m:
             out[m.group(1)] = int(m.group(2))
     return out
+
+
+def _is_manual_ae(v) -> bool:
+    return v is not None and (abs(float(v) - 1) < 1e-3 or abs(float(v) - AE_MANUAL_ALT) < 1e-3)
+
+
+def read_camera_controls(cap, dev: str | None, names=CONTROL_KEYS) -> dict:
+    """Exact control values the camera reports: cap.get(CAP_PROP_*) (-1 = unsupported), overridden by the v4l2-ctl
+    readback (exact driver integers) where available. Disagreements are printed as a note."""
+    cvv = {}
+    for k in names:
+        try:
+            v = float(cap.get(CV_PROP[k]))
+        except Exception:
+            continue
+        if v != -1.0:
+            cvv[k] = v
+    v4l = get_controls(dev, names)
+    out = {}
+    for k in names:
+        if k in v4l:
+            out[k] = int(v4l[k])
+        elif k in cvv:
+            v = cvv[k]
+            out[k] = round(v, 3) if (k == "auto_exposure" and abs(v - round(v)) > 1e-6) else int(round(v))
+    diff = {k: (cvv[k], v4l[k]) for k in v4l if k in cvv and abs(cvv[k] - v4l[k]) > 0.5}
+    if diff:
+        print(f"note: OpenCV / v4l2-ctl readbacks differ (using v4l2-ctl): {diff}", flush=True)
+    return out
+
+
+def _set(cap, dev: str | None, k: str, v) -> bool:
+    """One control write through the capture (cap.set); falls back to v4l2-ctl when OpenCV refuses it."""
+    try:
+        ok = bool(cap.set(CV_PROP[k], float(v)))
+    except Exception:
+        ok = False
+    if not ok and dev:
+        common.set_controls(dev, {k: v})
+    return ok
+
+
+def apply_camera_controls(cap, dev: str | None, ctrl: dict) -> None:
+    """Pin the camera: camera.yaml `controls` (power line), then the MANUAL FLAGS FIRST (auto exposure off -> manual = 1,
+    falling back to 0.25; auto white balance off), then the numeric values of `ctrl` in LOCK_ORDER. Keys of `ctrl` that
+    are not controls (verified, problems, auto_brightness, ...) are ignored."""
+    if dev:
+        common.set_controls(dev, common.camera_cfg().get("controls", {}))
+    _set(cap, dev, "auto_exposure", MANUAL_FLAGS["auto_exposure"])
+    ae = read_camera_controls(cap, dev, ["auto_exposure"]).get("auto_exposure")
+    if ae is not None and not _is_manual_ae(ae):
+        try:
+            cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, AE_MANUAL_ALT)
+        except Exception:
+            pass
+        ae = read_camera_controls(cap, dev, ["auto_exposure"]).get("auto_exposure")
+        if ae is not None and not _is_manual_ae(ae) and dev:
+            common.set_controls(dev, {"auto_exposure": MANUAL_FLAGS["auto_exposure"]})
+    _set(cap, dev, "white_balance_automatic", MANUAL_FLAGS["white_balance_automatic"])
+    for k in LOCK_ORDER:
+        if ctrl.get(k) is not None:
+            _set(cap, dev, k, int(round(float(ctrl[k]))))
+
+
+def verify_camera_controls(got: dict, want: dict) -> tuple[list, list]:
+    """(problems, unverified): manual flags must read back as manual, every requested numeric value within
+    +-max(1, 1 %). Controls that could not be read back are 'unverified' (not a failure)."""
+    problems, unverified = [], []
+    for k, need in MANUAL_FLAGS.items():
+        if k not in got:
+            unverified.append(k)
+        elif not (_is_manual_ae(got[k]) if k == "auto_exposure" else int(round(float(got[k]))) == need):
+            problems.append(f"{k}={got[k]} (want {'manual (1 / 0.25)' if k == 'auto_exposure' else need})")
+    for k in LOCK_ORDER:
+        if want.get(k) is None:
+            continue
+        if k not in got:
+            unverified.append(k)
+        elif abs(float(got[k]) - float(want[k])) > max(1.0, 0.01 * abs(float(want[k]))):
+            problems.append(f"{k}={got[k]} (want {want[k]})")
+    return problems, unverified
 
 
 def _mean_grey(cap, n=5) -> float:
@@ -157,59 +264,91 @@ def _mean_grey(cap, n=5) -> float:
     return float(np.mean(vals)) if vals else 0.0
 
 
-def apply_vision_controls(cap, dev: str, locked: dict | None = None) -> dict:
-    """Stable exposure / white balance for board reading.
+def _finish(cap, dev: str | None, want: dict, extra: dict | None = None) -> dict:
+    """Let the values take effect, read everything back, verify, and build the record stored as camera_controls:
+    the exact read-back values (requested values where a control cannot be read), plus verified / problems."""
+    _mean_grey(cap, 10)
+    got = read_camera_controls(cap, dev)
+    problems, unverified = verify_camera_controls(got, want)
+    rec = {k: want[k] for k in LOCK_ORDER if want.get(k) is not None}
+    rec.update(got)
+    rec.update(extra or {})
+    rec.update(verified=not problems, problems=problems)
+    if problems:
+        print(f"WARNING camera controls not locked: {'; '.join(problems)}\n  a hand or the light can now change the "
+              f"exposure: check `v4l2-ctl -d {dev} -l`, re-run, or recalibrate", flush=True)
+    if unverified:
+        print(f"note: no readback for {sorted(set(unverified))} (applied, not verified)", flush=True)
+    return rec
 
-    locked given (e.g. from the baseline) -> set exactly those values.
+
+def apply_vision_controls(cap, dev: str, locked: dict | None = None) -> dict:
+    """Stable exposure / white balance for board reading. Returns the record to store as camera_controls.
+
+    locked given (e.g. the baseline's camera_controls) -> re-apply exactly those values (manual flags first).
     Otherwise camera.yaml `vision_controls.mode`:
-      auto_then_lock (default): auto exposure + auto WB for settle_s while streaming, read back the settled values,
-                                lock them, then nudge the exposure so the locked brightness matches the auto one
-                                (some UVC cameras do not report the auto exposure value back).
-      fixed:                    use exposure_time_absolute / white_balance_temperature from camera.yaml.
-    Returns the locked control dict (store it with the baseline)."""
-    cfg = common.camera_cfg()
-    common.set_controls(dev, cfg.get("controls", {}))
-    vc = cfg.get("vision_controls", {}) or {}
+      auto_then_lock (default): auto exposure + auto WB for settle_s while streaming (on the cleared board), read back
+                                the settled values, lock them in manual mode, then nudge the exposure so the locked
+                                brightness matches the auto one (some UVC cameras do not report the auto exposure).
+      fixed:                    the exposure_time_absolute / white_balance_temperature / gain / gamma /
+                                backlight_compensation values from camera.yaml.
+    Every path reads the controls back and verifies them (record['verified'], record['problems'])."""
+    vc = common.camera_cfg().get("vision_controls", {}) or {}
     if locked:
-        # backlight_compensation is a scene-dependent in-camera brightness adjustment (UVC default 1): an empty
-        # board and a board full of pieces then come out at different brightness with identical exposure / gain
-        common.set_controls(dev, {"auto_exposure": 1, "exposure_time_absolute": locked["exposure_time_absolute"],
-                                  "gain": int(locked.get("gain", 35)),
-                                  "gamma": int(locked.get("gamma", 135)),
-                                  "backlight_compensation": int(locked.get("backlight_compensation", 0)),
-                                  "white_balance_automatic": 0,
-                                  "white_balance_temperature": locked["white_balance_temperature"]})
-        _mean_grey(cap, 10)
-        return dict(locked)
+        want = {k: locked[k] for k in LOCK_ORDER if locked.get(k) is not None}
+        # backlight_compensation is a scene-dependent in-camera brightness adjustment (UVC default 1): an empty board
+        # and a board full of pieces then come out at different brightness with identical exposure / gain
+        want.setdefault("backlight_compensation", 0)
+        apply_camera_controls(cap, dev, want)
+        return _finish(cap, dev, want, {k: locked[k] for k in ("auto_brightness",) if k in locked})
     if vc.get("mode", "auto_then_lock") == "fixed":
         locked = {"exposure_time_absolute": int(vc.get("exposure_time_absolute", 300)),
                   "white_balance_temperature": int(vc.get("white_balance_temperature", 4600)),
                   "gain": int(vc.get("gain", 35)), "gamma": int(vc.get("gamma", 135)),
                   "backlight_compensation": int(vc.get("backlight_compensation", 0))}
         return apply_vision_controls(cap, dev, locked)
-    common.set_controls(dev, {"auto_exposure": 3, "white_balance_automatic": 1})
+    if dev:
+        common.set_controls(dev, common.camera_cfg().get("controls", {}))
+    pipeline = {k: int(vc[k]) for k in ("gamma", "backlight_compensation") if vc.get(k) is not None}
+    for k, v in pipeline.items():                    # non-auto image pipeline settings first: AE settles with them
+        _set(cap, dev, k, v)
+    _set(cap, dev, "auto_exposure", AE_AUTO)
+    _set(cap, dev, "white_balance_automatic", 1)
     t0 = time.time()
     while time.time() - t0 < float(vc.get("settle_s", 2.0)):
         cap.read()
     target = _mean_grey(cap, 8)
-    got = get_controls(dev, ["exposure_time_absolute", "white_balance_temperature"])
-    exp = int(got.get("exposure_time_absolute", 300))
-    wb = int(got.get("white_balance_temperature", 4600))
-    common.set_controls(dev, {"auto_exposure": 1, "exposure_time_absolute": exp,
-                              "white_balance_automatic": 0, "white_balance_temperature": wb})
+    got = read_camera_controls(cap, dev)
+    want = {k: got[k] for k in LOCK_ORDER if k in got}
+    want.update(pipeline)
+    want.setdefault("exposure_time_absolute", int(vc.get("exposure_time_absolute", 300)))
+    want.setdefault("white_balance_temperature", int(vc.get("white_balance_temperature", 4600)))
+    apply_camera_controls(cap, dev, want)
+    exp = int(want["exposure_time_absolute"])
     for _ in range(5):  # match the auto brightness
         _mean_grey(cap, 6)
         cur = _mean_grey(cap, 4)
         if target <= 0 or cur <= 0 or abs(cur / target - 1) < 0.06:
             break
         exp = int(np.clip(exp * target / cur, 1, 5000))
-        common.set_controls(dev, {"exposure_time_absolute": exp})
-    locked = {"exposure_time_absolute": exp, "white_balance_temperature": wb, "auto_brightness": round(target, 1)}
-    print(f"camera locked: exposure {exp}, white balance {wb} K (auto brightness {target:.0f})", flush=True)
-    return locked
+        _set(cap, dev, "exposure_time_absolute", exp)
+    want["exposure_time_absolute"] = exp
+    rec = _finish(cap, dev, want, {"auto_brightness": round(target, 1)})
+    print(f"camera locked (manual): exposure {rec.get('exposure_time_absolute')}, gain {rec.get('gain')}, white balance "
+          f"{rec.get('white_balance_temperature')} K, brightness {rec.get('brightness')}, contrast {rec.get('contrast')} "
+          f"(auto brightness {target:.0f}; readback {'OK' if rec['verified'] else 'MISMATCH'})", flush=True)
+    return rec
+
+
+def camera_controls_to_store(rec: dict) -> dict:
+    """The part of a control record that belongs in empty_board_baseline.json:camera_controls."""
+    keep = CONTROL_KEYS + ("auto_brightness", "verified", "problems", "locked_at", "photometric_check")
+    return {k: rec[k] for k in keep if k in rec}
 
 
 def open_vision_camera(size=DEFAULT_SIZE, locked: dict | None = None):
+    """Open the wrist camera and pin exposure / white balance (re-applied on EVERY open, manual flags first).
+    Returns (cap, record) - record = read-back control values + verified / problems."""
     cap = common.open_camera(tuple(size))
     locked = apply_vision_controls(cap, common.camera_device(), locked)
     return cap, locked

@@ -8,7 +8,7 @@
   - **Phase 0 (Baseline & Env):** COMPLETE (`docs/baseline-commit.txt`, `docs/baseline-freeze.txt`).
   - **Phase 1 (Physical Arm Control):** COMPLETE (ports verified, motor calibrations saved).
   - **Phase 2 (Camera & Board Calibration):** COMPLETE — 2A Intrinsics (`1.04 px` RMS); 2B Hand-Eye (`2.74 px` per-coord / `3.87 px` 2D RMS, `custom/config/hand_eye.json`); 2C Board Calibration (`0.21 mm` fit on the original `28.0 mm` board, `custom/config/board_poses.json`; the vision stack now uses the 30 mm floor sheet, see the state updates below).
-  - **Phase 3 (Vision & Game-State Tracking):** ACTIVE FOCUS — fixed-exposure camera, `3d_column` square classifier, Tier 1 + height-aware parallax tracker, live drift registration, 1-ply take-back detection. Offline suite `tests/test_vision_custom.py` sections 1–35 pass (280 checks); first complete live game verified (`game_20261210_160625`, 32. Qc6#). Vision-first auto-setup (`custom/scripts/setup_board.py`, branch `feat/vision-auto-setup`) is offline-verified and awaiting hardware. Current state: the last two sections of this file.
+  - **Phase 3 (Vision & Game-State Tracking):** ACTIVE FOCUS — fixed-exposure camera, `3d_column` square classifier, Tier 1 + height-aware parallax tracker, live drift registration, 1-ply take-back detection. Offline suite `tests/test_vision_custom.py` sections 1–35 pass (280 checks); first complete live game verified (`game_20261210_160625`, 32. Qc6#). Vision-first auto-setup (`custom/scripts/setup_board.py`) is merged into `phase3-vision` (PR #2, merge `ab72dc6`), offline-verified and awaiting hardware. Current state: the last two sections of this file.
 
 ---
 
@@ -290,7 +290,7 @@
 
 ---
 
-## Vision-First Auto-Setup & Self-Healing Plan (2026-12-10, branch `feat/vision-auto-setup`)
+## Vision-First Auto-Setup & Self-Healing Plan (2026-12-10, merged into `phase3-vision`)
 
 ### Goal
 - **Before:** setting up the board took five manual steps:
@@ -310,7 +310,8 @@
   - FK-independent corner locking and a 49-corner PnP board pose;
   - self-healing reads: a read-0 drift allowance, an idle re-check, and an adaptive photometric anchor.
 - **Isolation:**
-  - All work is on `feat/vision-auto-setup`, branched from `phase3-vision` @ 783535e. The base was clean, so no checkpoint commit was needed.
+  - Developed on `feat/vision-auto-setup` (commit `b8c7e55`), branched from `phase3-vision` @ 783535e. The base was clean, so no checkpoint commit was needed.
+  - Merged into `phase3-vision` on 2026-12-10 through PR #2 (`tanush31s/so101-chess`), merge commit `ab72dc6`. The feature branch is kept on origin.
   - `upstream/`, `.env` and the live configs were not touched: `empty_board_baseline.{json,npz}`, `board_poses.json`, `poses.yaml` and `camera.yaml` are sha256-identical before and after.
   - No hardware was used.
 
@@ -428,8 +429,8 @@
     - a full run reaches 64/64;
     - `--reanchor` follows a (+4, −2) px move.
 - **`--help`:** `setup_board.py`, `game_state_tracker.py`, `board_calibration.py` and `square_classifier.py` all work offline.
-- **Read-only real replays:** each game's classifier was trained in memory from its own `calib_*` (as `--train-from`, never saved), with `log_dir=None`. They were run on HEAD 783535e and on this branch:
-  | Game | Calibration | HEAD 783535e | This branch |
+- **Read-only real replays:** each game's classifier was trained in memory from its own `calib_*` (as `--train-from`, never saved), with `log_dir=None`. They were run on 783535e (before the merge) and on `b8c7e55`:
+  | Game | Calibration | 783535e | `b8c7e55` |
   |---|---|---|---|
   | `game_20261209_214744` | `calib_20261209_214606` | 23 plies, final `1rbq1rk1/2pp1ppp/p1n3n1/2P1p3/2N1P3/B1PQ1N2/P4PPP/R4RK1 b - - 0 12` | Identical (anchor ends at 0.997 / −0.36) |
   | `game_20261209_224348` | `calib_20261209_214606` | 36 plies, 6 take-backs incl. exd5, final `r2q1rk1/p4ppp/1p6/3p4/3b4/1B6/PP2QPPP/R4RK1 w - - 0 19` | Identical |

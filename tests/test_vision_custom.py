@@ -42,6 +42,15 @@
 19. Empty gate vs piece overlap: training empties the stage-1 model reads as pieces (d6 / f6 under the black rank-7
     pawns) are left out of the gate thresholds, so the cream-on-cream rank-2 pawns stay outside it; a gate that any
     start piece would pass is disabled for that square type. camera.yaml defaults to mode fixed (exposure 210).
+20. 3D geometry: BoardProjector.board_to_pixel(x, y, z) == _board_to_px at z = 0 (refined H and FK), camera_in_board()
+    of the real rig's homography, lean direction; ParallaxModel coverage (56 mm Q on d3 hides d2, not d1) and
+    piece_heights_mm (defaults, board.yaml override, unknown piece refused); a 'flat' baseline loads with a NOTE.
+21. Option A on a synthetic 3D rig (the real rig's homography + intrinsics, Staunton-profile pieces rendered as solids
+    of revolution): after 12. Qxd3 the 3d_column classifier reads d3 W and d2 '.' (d2's upright column is clear above
+    the queen); the flat classifier reads d2 W (the live game_20261209_214744 misread).
+22. Option C: GameStateTracker on those renders resolves 12. Qxd3 (not Qd2) and 12... Rb1 (36 mm rook on b1) with no
+    verify_manual; Qxd3 beats Qd2 on the height-aware score AND the frame-delta transition score (the pre-move reference
+    frame is kept with its overhang outlier squares masked); flat + one-rank rules reproduces the live 12. Qd2.
 Nothing is written to custom/config/. Tests 1-6 are pinned to the archived toy-board run (archive_toy24mm/).
 """
 
@@ -850,7 +859,7 @@ def test_overhang():
           f"{ev['excluded']['f2f3']}); g1 = overhang")
     proj = BoardProjector(poses=POSES, q6=Q_CAP, size=RT, verbose=False)
     frame = cv2.resize(RAW, RT)
-    tr = GameStateTracker(_QueueClassifier(p), proj, fen=fen)
+    tr = GameStateTracker(_QueueClassifier(p), proj, fen=fen, parallax=None)     # geometry-free one-rank rules
     ev = tr.evaluate(frame, 0.0)
     check(ev["type"] == "move" and ev["san"] == "Nf3" and ev.get("recovered") == "tier1" and tr.board.fen() == nb.fen(),
           f"tracker: MOVE {ev.get('san')} [{ev.get('recovered')}], FEN advanced")
@@ -858,7 +867,7 @@ def test_overhang():
     pt = clean_probs(labels_from_board(nb), 0.98)                # every square as confident as f3 ...
     set_sq(pt, "g1", 0.01, 0.98, 0.01)                           # ... including the overhung g1
     d = decide(b, pt)
-    tr = GameStateTracker(_QueueClassifier(pt), proj, fen=fen)
+    tr = GameStateTracker(_QueueClassifier(pt), proj, fen=fen, parallax=None)
     ev = tr.evaluate(frame, 0.0)
     check(d["type"] == "no_change" and ev["type"] == "verify_manual" and {"f3", "g1", "d1", "f2"} <= set(
           ev["disputed_squares"]) and tr.board.fen() == fen,
@@ -996,7 +1005,7 @@ def test_patch_delta():
     clean_b = {"probs": clean_probs(labels_from_board(b)), "outlier": np.zeros(64, bool), "gain": 1.0,
                "photometric_ok": True, "patch_L": LA}
     tie = {"probs": p, "outlier": np.zeros(64, bool), "gain": 1.0, "photometric_ok": True, "patch_L": LB}
-    tr = GameStateTracker(_SeqClassifier([clean_b, tie]), proj, fen=fen)
+    tr = GameStateTracker(_SeqClassifier([clean_b, tie]), proj, fen=fen, parallax=None)   # one-rank rules + tie-break
     e0 = tr.evaluate(fA, 0.0)
     check(e0["type"] == "no_change" and tr.ref_fen == fen and tr.ref_L is not None,
           "clean no_change read of 1. e4 e5 stored as the reference frame")
@@ -1007,7 +1016,7 @@ def test_patch_delta():
           f"reference advanced to the new FEN")
     tr.set_fen(fen)
     check(tr.ref_L is None and tr.patch_delta(tie) is None, "set_fen clears the reference (no stale delta)")
-    tr2 = GameStateTracker(_SeqClassifier([tie]), proj, fen=fen)
+    tr2 = GameStateTracker(_SeqClassifier([tie]), proj, fen=fen, parallax=None)
     e2 = tr2.evaluate(fB, 0.0)
     check(e2["type"] == "verify_manual" and tr2.board.fen() == fen,
           f"no accepted reference yet -> no delta -> {e2['type']} (FEN kept)")
@@ -1507,6 +1516,256 @@ def test_empty_gate_overlap():
           f"the {other} gate is decided on its own ({'ON' if clf2.base['empty_gate'][other]['enabled'] else 'OFF'})")
 
 
+# --------------------------------------------------------------------------- 20-22. 3D column + height-aware parallax
+# The real rig's refined homography (custom/vision/output/calib_20261209_214606, auto_7x7 0.34 px): camera at board
+# (f 3.04, r 9.52) 330.1 mm above the 30 mm floor sheet, behind rank 8 looking toward rank 1 (rank 1 at the image top).
+H_RIG = np.array([[-0.076448, -0.005553, 0.344248],
+                  [-0.003694, 0.072233, -0.412541],
+                  [0.006884, -0.023494, 1.0]])
+FEN12 = "1rbq1rk1/2pp1ppp/p1n3n1/2P1p3/2N1P3/B1Pp1N2/P4PPP/R2Q1RK1 w - - 4 12"   # game_20261209_214744 before 12. Qxd3
+
+
+def rig_projector() -> BoardProjector:
+    import copy
+    poses = copy.deepcopy(POSES)
+    poses["sessions"]["0"]["nominal_square_mm"] = 30.0            # metric scale of the plane pose: 30 mm squares
+    p = BoardProjector(poses=poses, q6=Q_CAP, size=RT, verbose=False)
+    p._set_H(H_RIG, "synthetic rig (calib_20261209_214606 homography)", {})
+    return p
+
+
+def piece_profile(piece: str, z):
+    """Staunton-like radius (mm) at height z for the synthetic renders: wide base, slender stem, collar, neck, crown
+    tapering to a finial. Fitted so a 56 mm queen on d3 hides d2's upright column only below ~13 mm, as the real queen
+    does in frame_057 (column dE 52 / 35 at z 6 / 9 mm, <= 5 from 12 mm up)."""
+    h, rb, rt = cvn.piece_geometry()[piece.upper()]
+    return np.interp(np.asarray(z, float) / h, [0.0, 0.10, 0.20, 0.70, 0.74, 0.80, 0.84, 0.92, 1.0],
+                     [rb, rb, 0.50 * rb, 0.34 * rb, 0.75 * rt, 0.75 * rt, 0.40 * rt, 0.50 * rt, 0.15 * rt])
+
+
+class SynthRig:
+    """Renders the 30 mm cream / tan sheet on the floor through the projector's homography + lens distortion, with
+    pieces as solids of revolution (stacked cross-section discs projected with board_to_pixel, far -> near)."""
+    SHEET = 0.9
+    CREAM, TAN, FLOOR = (220, 232, 238), (90, 130, 175), (62, 74, 86)
+    WHITE, BLACK = np.array([150, 188, 205], float), np.array([30, 28, 33], float)
+
+    def __init__(self, proj: BoardProjector, seed: int = 0):
+        self.p = proj
+        W, H = proj.size
+        uu, vv = np.meshgrid(np.arange(W, dtype=np.float64), np.arange(H, dtype=np.float64))
+        nrm = proj.intr.undistort_points(np.column_stack([uu.ravel(), vv.ravel()]))
+        hom = np.column_stack([nrm, np.ones(len(nrm))]) @ np.linalg.inv(proj.H).T
+        f, r = (hom[:, 0] / hom[:, 2]).reshape(H, W), (hom[:, 1] / hom[:, 2]).reshape(H, W)
+        fi, ri = np.floor(f + 0.5).astype(int), np.floor(r + 0.5).astype(int)
+        on = (fi >= 0) & (fi <= 7) & (ri >= 1) & (ri <= 8)
+        m = self.SHEET
+        sheet = (f > -0.5 - m) & (f < 7.5 + m) & (r > 0.5 - m) & (r < 8.5 + m)
+        img = np.empty((H, W, 3), np.float32)
+        img[:] = self.FLOOR
+        img[sheet] = self.CREAM
+        img[on & ~LIGHT[np.clip(fi, 0, 7) + 8 * (np.clip(ri, 1, 8) - 1)]] = self.TAN
+        grain = cv2.GaussianBlur(np.random.default_rng(seed).normal(0, 4.0, (H, W)).astype(np.float32), (0, 0), 1.5)
+        self.base = np.clip(img + grain[..., None], 0, 255).astype(np.uint8)
+        self.cam = proj.camera_in_board()
+
+    def render(self, board: chess.Board, rng, noise: float = 2.0) -> np.ndarray:
+        img = self.base.copy()
+        fc, rc, _ = self.cam
+        S = self.p.S * 1000.0
+        a = np.linspace(0, 2 * np.pi, 28, endpoint=False)
+        pcs = sorted(((-np.hypot(chess.square_file(q) - fc, chess.square_rank(q) + 1 - rc), q, pc)
+                      for q, pc in board.piece_map().items()), key=lambda x: x[0])
+        for _, q, pc in pcs:
+            f0, r0 = chess.square_file(q), chess.square_rank(q) + 1
+            h = cvn.piece_geometry()[pc.symbol().upper()][0]
+            col = self.WHITE if pc.color == chess.WHITE else self.BLACK
+            for z in np.arange(0.0, h + 1e-6, 0.75):
+                rho = float(piece_profile(pc.symbol(), z)) / S
+                uv = self.p.board_to_pixel(f0 + rho * np.cos(a), r0 + rho * np.sin(a), np.full(len(a), z))
+                shade = tuple(float(c) for c in np.clip(col * (0.80 + 0.35 * z / h), 0, 255))
+                cv2.fillConvexPoly(img, np.round(uv * 16).astype(np.int32), shade, lineType=cv2.LINE_AA, shift=4)
+        out = img.astype(np.float32) * rng.uniform(0.99, 1.01) + rng.normal(0, noise, img.shape)
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def test_3d_geometry():
+    print("20. 3D geometry: board_to_pixel(x, y, z), camera_in_board, ParallaxModel coverage, piece heights", flush=True)
+    from game_state_tracker import ParallaxModel
+    rig = rig_projector()
+    fk = BoardProjector(poses=POSES, q6=Q_CAP, size=RT, verbose=False)
+    g = np.stack(np.meshgrid(np.linspace(-0.5, 7.5, 9), np.linspace(0.5, 8.5, 9)), -1).reshape(-1, 2)
+    for name, p in (("refined H", rig), ("FK", fk)):
+        d = np.abs(p.board_to_pixel(g[:, 0], g[:, 1], 0.0) - p._board_to_px(g)).max()
+        check(d < 1e-3, f"{name}: board_to_pixel(x, y, z=0) == _board_to_px on 81 grid corners (max {d:.1e} px)")
+    fc, rc, hc = rig.camera_in_board()
+    check(abs(fc - 3.04) < 0.02 and abs(rc - 9.52) < 0.02 and abs(hc - 330.1) < 1.0,
+          f"camera_in_board of the rig homography: f {fc:.2f}, r {rc:.2f}, {hc:.1f} mm above the sheet")
+    sq = chess.parse_square
+    top = rig.board_to_pixel(3.0, 3.0, 56.0)
+    poly = rig.square_polygons_px(inset=0.0)
+    inside = {n: cv2.pointPolygonTest(poly[n].astype(np.float32), tuple(float(v) for v in top), False) >= 0
+              for n in ("d1", "d2", "d3")}
+    check(inside["d2"] and not inside["d3"] and not inside["d1"],
+          f"the top of a 56 mm piece on d3 projects inside d2 (away from the camera): {np.round(top, 1).tolist()}")
+    pm = ParallaxModel.from_projector(rig)
+    cq, cp = pm.coverage(sq("d3"), "Q"), pm.coverage(sq("g2"), "P")
+    W = pm.expected(chess.Board("4k3/8/8/8/8/3Q4/8/4K3 w - - 0 1"))
+    check(cq[sq("d2")] >= 0.6 and cq[sq("d1")] < 0.05 and cp[sq("g1")] < 0.35 and W[sq("d2")].tolist() == [1.0, 1.0, 0.0]
+          and W[sq("d1")].tolist() == [1.0, 0.0, 0.0],
+          f"ParallaxModel: Q d3 hides {cq[sq('d2')]:.2f} of d2's core, {cq[sq('d1')]:.2f} of d1's; P g2 -> g1 "
+          f"{cp[sq('g1')]:.2f}; W[d2] = {W[sq('d2')].tolist()} (empty or white)")
+    try:
+        ParallaxModel((3.0, 9.0, 60.0))
+        check(False, "a camera 60 mm above the sheet was accepted")
+    except ValueError:
+        check(True, "ParallaxModel refuses a camera < 70 mm above the sheet")
+    defaults = {"K": 58.0, "Q": 56.0, "B": 46.0, "R": 36.0, "N": 33.0, "P": 29.0}
+    over = cvn.piece_heights_mm({"piece_heights_mm": {"q": 60}})
+    check(cvn.piece_heights_mm({}) == defaults and cvn.piece_heights_mm() == defaults and over["Q"] == 60.0
+          and over["K"] == 58.0, f"piece_heights_mm: defaults == board.yaml {cvn.piece_heights_mm()}; override Q -> 60")
+    try:
+        cvn.piece_heights_mm({"piece_heights_mm": {"X": 10}})
+        check(False, "unknown piece X accepted")
+    except ValueError:
+        check(True, "piece_heights_mm refuses an unknown piece")
+
+
+def _rig_scene():
+    """Rig projector, renderer, 3d_column + flat classifiers trained on 5 empty + 6 start renders, and the renders of
+    FEN12 before 12. Qxd3, after it, and after 12... Rb1 (cached)."""
+    global _RIG_SCENE
+    if "_RIG_SCENE" in globals():
+        return _RIG_SCENE
+    import contextlib
+    import io
+    proj = rig_projector()
+    rig = SynthRig(proj)
+    rng = np.random.default_rng(12)
+    empty = [rig.render(chess.Board(None), rng) for _ in range(5)]
+    start = [rig.render(chess.Board(), rng) for _ in range(6)]
+    clfs = {}
+    for mode in ("3d_column", "flat"):
+        clf = SquareClassifier()
+        with contextlib.redirect_stdout(io.StringIO()):
+            clf.calibrate_empty(empty, proj, locked={}, source="synthetic rig", feature_mode=mode)
+            clf.calibrate_start(start, proj)
+        clfs[mode] = clf
+    b0 = chess.Board(FEN12)
+    b1 = b0.copy()
+    b1.push_san("Qxd3")
+    b2 = b1.copy()
+    b2.push_san("Rb1")
+    frames = [rig.render(b, rng) for b in (b0, b1, b2)]
+    _RIG_SCENE = SimpleNamespace(proj=proj, rig=rig, clfs=clfs, boards=(b0, b1, b2), frames=frames)
+    return _RIG_SCENE
+
+
+def test_option_a_column():
+    print("21. Option A: 3D base + upright column on a synthetic rig (56 mm Q on d3 leaning into d2)", flush=True)
+    sc = _rig_scene()
+    sq = chess.parse_square
+    c3, cf = sc.clfs["3d_column"], sc.clfs["flat"]
+    cg = c3.base["empty_gate"].get("column") or {}
+    check(c3.mode == "3d_column" and cf.mode == "flat" and cf.base["empty_gate"].get("column") is None
+          and all(cg.get(k, {}).get("enabled") for k in ("light", "dark")),
+          f"3d_column baseline: column gate ON for light / dark (thresholds {cg.get('light', {}).get('thresholds')}); "
+          f"flat baseline: none")
+    y1 = labels_from_board(sc.boards[1])
+    r3 = c3.classify(sc.frames[1], sc.proj)
+    rf = cf.classify(sc.frames[1], sc.proj)
+    p3, pf = r3["probs"].argmax(1), rf["probs"].argmax(1)
+    d2 = r3["per_square"]["d2"]
+    prof = np.round(r3["spine"][sq("d2")], 0).astype(int).tolist()
+    check(p3[sq("d3")] == 1 and p3[sq("d2")] == 0 and p3[sq("d1")] == 0 and d2["column_gate"],
+          f"3d_column after 12. Qxd3: d3 {sqc_name(p3[sq('d3')])}, d2 {sqc_name(p3[sq('d2')])} (column gate: col_med "
+          f"{d2['col_med']}, col_frac {d2['col_frac']}; dE by height 6..30 mm {prof}), d1 {sqc_name(p3[sq('d1')])}")
+    check(int((p3 == y1).sum()) == 64, f"3d_column: {int((p3 == y1).sum())}/64 squares of the Qxd3 position")
+    check(pf[sq("d3")] == 1 and pf[sq("d2")] == 1,
+          f"flat (control): d2 {sqc_name(pf[sq('d2')])} -- the queen's body over d2's floor, the live misread")
+    r3b = c3.classify(sc.frames[2], sc.proj)
+    y2 = labels_from_board(sc.boards[2])
+    check(int((r3b["probs"].argmax(1) == y2).sum()) == 64,
+          f"3d_column after 12... Rb1: {int((r3b['probs'].argmax(1) == y2).sum())}/64 (b1 black rook, b8 empty)")
+    # an older baseline (saved before the column features: no feature_mode) loads as 'flat' with a NOTE, still works
+    import contextlib
+    import io
+    import tempfile
+    import square_classifier as sqc
+    old = SquareClassifier(dict(cf.base), dict(cf.arr))
+    old.base.pop("feature_mode")
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "empty_board_baseline.json"
+        old.save(path)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ld = SquareClassifier.load(path)
+    ro = ld.classify(sc.frames[1], sc.proj)
+    check(ld.mode == "flat" and "NOTE" in buf.getvalue() and "--train-from" in buf.getvalue() and sqc.FEATURE_MODE ==
+          "3d_column" and not np.any(ro["column_gated"]) and ro["probs"].argmax(1)[chess.parse_square("d3")] == 1,
+          "a baseline without feature_mode loads as 'flat' (NOTE: retrain with --train-from), classifies, no column gate")
+
+
+def sqc_name(k) -> str:
+    return "W" if k == 1 else "B" if k == 2 else "."
+
+
+def test_option_c_tracker():
+    print("22. Option C: tracker resolves 12. Qxd3 / 12... Rb1 with height-aware parallax + frame delta", flush=True)
+    import contextlib
+    import io
+    sc = _rig_scene()
+    want = [m.uci() for m in sc.boards[2].move_stack[-2:]]
+
+    def run(mode, parallax):
+        tr = GameStateTracker(sc.clfs[mode], sc.proj, fen=FEN12, save_frames=False, parallax=parallax)
+        evs, masks = [], []
+        with contextlib.redirect_stdout(io.StringIO()):
+            for i, fr in enumerate(sc.frames):
+                evs.append(tr.evaluate(fr, float(i)))
+                masks.append(None if tr.ref_L is None else
+                             [chess.square_name(int(v)) for v in np.flatnonzero(tr.ref_mask)] if tr.ref_mask is not None
+                             else [])
+        return tr, evs, masks
+
+    def scores(ev):
+        top = {t_["san"]: t_ for t_ in ((ev.get("scores") or {}).get("top") or ev.get("top") or [])}
+        return {k: (top[k]["score"], top[k]["transition"]) for k in ("Qxd3", "Qd2") if k in top}
+
+    tr, evs, masks = run("3d_column", "auto")
+    desc = tr.parallax.describe() if tr.parallax is not None else {}
+    check(tr.parallax is not None and abs(desc["camera_height_mm"] - 330.1) < 1.0 and desc["pieces"]["Q"][0] == 56.0,
+          f"parallax 'auto' from the projector: camera ({desc.get('camera_f')}, {desc.get('camera_r')}) "
+          f"{desc.get('camera_height_mm')} mm, Q {desc.get('pieces', {}).get('Q')}")
+    kinds = [e["type"] for e in evs]
+    e1, e2 = evs[1], evs[2]
+    sc1 = scores(e1)
+    check(kinds[0] == "no_change" and masks[0] is not None and "d2" in masks[0],
+          f"pre-move read: {kinds[0]}, stored as the delta reference with its outlier squares masked {masks[0]} "
+          f"(d2 under the d3 pawn's head)")
+    check(e1["type"] == "move" and e1["san"] == "Qxd3" and "verify_manual" not in kinds and set(sc1) == {"Qxd3", "Qd2"}
+          and sc1["Qxd3"][1] > sc1["Qd2"][1] and sum(sc1["Qxd3"]) > sum(sc1["Qd2"]),
+          f"3d_column + parallax: {e1['type']} {e1.get('san')} [{e1.get('recovered') or 'direct'}]; (score, transition) "
+          f"{sc1} -- Qxd3 strictly beats Qd2 on both")
+    check(e2["type"] == "move" and e2["san"] == "Rb1" and [m.uci() for m in tr.board.move_stack] == want
+          and tr.board.fen() == sc.boards[2].fen(),
+          f"then {e2['type']} {e2.get('san')} [{e2.get('recovered') or 'direct'}]: FEN {tr.board.fen()}")
+    trc, evc, mc = run("flat", None)
+    check(evc[1]["type"] == "move" and evc[1]["san"] == "Qd2" and mc[0] is None,
+          f"control, flat + one-rank rules (before this change): {evc[1]['type']} {evc[1].get('san')} "
+          f"[{evc[1].get('recovered')}] -- the live misread reproduced (geometry-free: no reference from a frame with "
+          f"outlier squares)")
+    _, ev, _ = run("flat", "auto")
+    s1 = scores(ev[1])
+    check(ev[1]["type"] == "move" and ev[1]["san"] == "Qxd3" and ev[2].get("san") == "Rb1"
+          and sum(s1["Qxd3"]) > sum(s1["Qd2"]) and s1["Qxd3"][1] > s1["Qd2"][1],
+          f"Option C alone (flat, parallax on): {ev[1]['type']} {ev[1].get('san')} {s1}, {ev[2]['type']} {ev[2].get('san')}")
+    _, ev, _ = run("3d_column", None)
+    check(ev[1]["type"] == "move" and ev[1]["san"] == "Qxd3" and ev[2].get("san") == "Rb1",
+          f"Option A alone (3d_column, one-rank rules): {ev[1]['type']} {ev[1].get('san')}, {ev[2]['type']} "
+          f"{ev[2].get('san')}")
+
+
 def upstream_status() -> str:
     import subprocess
     return subprocess.run(["git", "-C", str(ROOT / "upstream" / "so101-chess"), "status", "--porcelain"],
@@ -1534,6 +1793,9 @@ if __name__ == "__main__":
     test_settle_gate()
     test_photometric_fit()
     test_empty_gate_overlap()
+    test_3d_geometry()
+    test_option_a_column()
+    test_option_c_tracker()
     print("6. upstream/so101-chess untouched", flush=True)
     check(upstream_status() == up0, f"git status unchanged ({upstream_status().strip() or 'clean'})")
     print("ALL PHASE 3 VISION TESTS PASSED")

@@ -19,6 +19,8 @@ Projection modes
                                         outlined squares -> clean fallback to FK)
       refine_with_four_corners(px)      4 clicked outer corners (same order as Phase 2C: h8, a8, a1, h1 for black)
   H is only used while the joints stay within 0.3 deg of the pose it was measured at.
+  3D (board_to_pixel(x, y, z_mm), camera_in_board()): points ABOVE the sheet (piece bodies). Refined: metric plane pose
+  from the planar decomposition of H with the nominal square size (no FK error at z = 0); else FK.
 
 CLI (no motion; one read-only joint read unless --no-serial):
   python custom/vision/board_projector.py --live [--refine | --click-refine] [--res 1920x1080] [--no-serial]
@@ -199,6 +201,49 @@ class BoardProjector:
         hom = np.column_stack([fr, np.ones(len(fr))]) @ self.H.T
         norm = hom[:, :2] / hom[:, 2:3]
         return self.intr.project(np.column_stack([norm, np.ones(len(norm))]))
+
+    # ------------------------------------------------------------------ 3D: points above the board plane
+    def plane_pose(self):
+        """Metric pose of the board plane in the camera frame: (P0, Pf, Pr, n) in mm such that the camera-frame point
+        of board (f, r) at height z mm above the sheet is P0 + f * Pf + r * Pr + z * n (n = unit normal toward the
+        camera). With a valid refined H it comes from the planar decomposition of H (H ~ [Pf Pr P0], metric scale from
+        the nominal square size), so it is exact at z = 0 wherever the refined grid is; otherwise from FK."""
+        key = ("H", self.H.tobytes()) if self.h_valid() else ("FK", tuple(np.round(self.q6, 4)))
+        cache = getattr(self, "_plane", None)
+        if cache is None or cache[0] != key:
+            S_mm = self.S * 1000.0
+            if key[0] == "H":
+                H = self.H / self.H[2, 2]
+                lam = 0.5 * (np.linalg.norm(H[:, 0]) + np.linalg.norm(H[:, 1])) / S_mm
+                Pf, Pr, P0 = H[:, 0] / lam, H[:, 1] / lam, H[:, 2] / lam
+                if P0[2] + 3.5 * Pf[2] + 4.5 * Pr[2] < 0:            # sign of H: the board lies in front of the camera
+                    Pf, Pr, P0 = -Pf, -Pr, -P0
+                n = np.cross(Pf, Pr)
+                n /= np.linalg.norm(n)
+            else:
+                def cam(f, r):
+                    return (self.board_point(f, r) - self.t_cw) @ self.R_cw * 1000.0
+                P0 = cam(0.0, 0.0)
+                Pf, Pr = cam(1.0, 0.0) - P0, cam(0.0, 1.0) - P0
+                n = np.array([0.0, 0.0, 1.0]) @ self.R_cw                  # world up in the camera frame
+            if n @ (P0 + 3.5 * Pf + 4.5 * Pr) > 0:                          # up = toward the camera (origin)
+                n = -n
+            self._plane = (key, (P0, Pf, Pr, n))
+        return self._plane[1]
+
+    def board_to_pixel(self, x, y, z=0.0) -> np.ndarray:
+        """Board coordinates (x = file f, y = rank r, the square-centre grid of _board_to_px; z = mm ABOVE the sheet)
+        -> pixels. Broadcasts; returns (..., 2). z = 0 reproduces _board_to_px (refined H or FK)."""
+        P0, Pf, Pr, n = self.plane_pose()
+        x, y, z = np.broadcast_arrays(np.asarray(x, float), np.asarray(y, float), np.asarray(z, float))
+        P = P0 + x[..., None] * Pf + y[..., None] * Pr + z[..., None] * n
+        return self.intr.project(P.reshape(-1, 3)).reshape(x.shape + (2,))
+
+    def camera_in_board(self) -> tuple:
+        """(f, r, height_mm): the board point straight below the camera centre, and its height above the sheet."""
+        P0, Pf, Pr, n = self.plane_pose()
+        f, r, h = np.linalg.solve(np.column_stack([Pf, Pr, n]), -P0)
+        return float(f), float(r), float(h)
 
     def square_centres_px(self) -> dict:
         sq = all_squares()

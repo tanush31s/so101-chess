@@ -6,4 +6,14 @@ square_size_mm: 30.0               # NOMINAL printed pitch (240.0 mm 8x8 grid). 
                                    # (board_poses.json nominal_square_mm; scale_rank / scale_file ~1.000 on a 100 % print)
 board_height_mm: -35.0             # measured floor offset below the robot base plane (sheet on the floor)
 orientation: black                 # arm sits behind Black (h8/a8 near base, a1/h1 far)
+# Measured piece heights above the sheet (mm, incl. the +3 mm ruler offset; 2026-12-09). Used by the tracker's
+# height-aware perspective model (custom/vision/game_state_tracker.py ParallaxModel): from the camera behind rank 8 a
+# 56 mm queen on d3 covers d2. Optional piece_radii_mm: {K: [base, top], ...} overrides the estimated silhouettes.
+piece_heights_mm:
+  K: 58.0
+  Q: 56.0
+  B: 46.0
+  R: 36.0
+  N: 33.0
+  P: 29.0
 # Toy 24.6 mm board (0.5 mm table plane) configs: custom/config/archive_toy24mm/

@@ -26,6 +26,14 @@ Pipeline per frame:
      g1 after Nf3: the camera looks from rank 8 toward rank 1). If that leaves several moves (g1 / d1 / f2 all still
      read W >= 0.85), the per-square patch delta against the frame of the last ACCEPTED board picks the one whose
      from-square visibly changed; none / several changed -> needs_verify.
+  5b. Height-aware parallax (Option C, default; --no-parallax = the one-rank rules of step 5): ParallaxModel puts
+     every piece's frustum (board.yaml piece_heights_mm) into the camera geometry (BoardProjector.camera_in_board) and
+     gives each candidate board its expected readings -- an empty square under a tall piece may read that piece's
+     colour (12. Qxd3: the 56 mm queen on d3 covers d2, so a W reading on d2 is explained by Qxd3, not an arrival for
+     Qd2). decide() and Tier 1 score every candidate with them, plus the transition score from the frame-to-frame
+     base-footprint delta vs the last accepted frame: the squares a candidate changes (occupant, colour, overhang) must
+     have changed, the others not (soft, +-3 nats per square), so Qxd3 (d1, d2, d3 changed) beats Qd2 (d3 changed
+     although Qd2 leaves it untouched).
   6. Tier 2 (needs_verify, once per stable board state): without --allow-motion -> 'verify_manual' (check the
      disputed squares). With --allow-motion + typed MOVE: arm_motion.PoseMover watch_pose -> verify_pose (its own
      baseline / homography: square_classifier.py --pose verify_pose) -> watch_pose; per disputed square keep the
@@ -62,6 +70,136 @@ PROMO = {"q": chess.QUEEN, "r": chess.ROOK, "b": chess.BISHOP, "n": chess.KNIGHT
 AR = np.arange(64)
 
 
+# --------------------------------------------------------------------------- Option C: height-aware parallax
+PARALLAX = {"cov_lo": 0.05, "cov_hi": 0.35, "core_inset": 0.18, "n_circle": 24}
+TRANSITION = {"delta_min_L": 6.0, "delta_ratio": 2.0, "cap": 3.0, "weight": 1.0}
+
+
+class ParallaxModel:
+    """Where each piece's body hides the board, from the camera centre and the measured piece heights (Option C).
+
+    A piece standing on square q is modelled as a frustum (base radius, top radius, height: board.yaml piece_heights_mm /
+    common_vision.piece_geometry). Its camera shadow on the sheet -- the central projection from the camera centre onto
+    z = 0 of its base and top circles, convex hull -- is the board area whose pixels show the piece instead of the
+    sheet. coverage(q, piece)[s] = fraction of square s's core (the classifier's 0.18-inset core, the same board area the
+    base features are measured on) inside that shadow. A 56 mm queen on d3 covers ~90 % of d2's core and none of d1's;
+    a 29 mm pawn covers little beyond its own square.
+
+    expected(board) -> W (64, 3): which readings each square may show for that board. Occupied: its colour. Empty: 'empty'
+    (weight 1) plus the colour of every piece overhanging it, weighted by its coverage (0 below cov_lo, 1 above cov_hi).
+    A candidate's score is sum_s log(sum_k p[s, k] W[s, k]): 'empty or the overhanging colour' costs nothing."""
+
+    def __init__(self, camera_frh, square_mm: float = 30.0, pieces: dict | None = None, **kw):
+        self.fc, self.rc, self.hc = (float(v) for v in camera_frh)
+        if self.hc <= 70.0:
+            raise ValueError(f"camera {self.hc:.0f} mm above the sheet: too low for the parallax model")
+        self.S = float(square_mm)
+        self.pieces = pieces or cvn.piece_geometry()
+        self.cfg = {**PARALLAX, **kw}
+        self._cov: dict = {}
+
+    @classmethod
+    def from_projector(cls, projector, **kw) -> "ParallaxModel":
+        return cls(projector.camera_in_board(), float(projector.S) * 1000.0, **kw)
+
+    def describe(self) -> dict:
+        return {"camera_f": round(self.fc, 2), "camera_r": round(self.rc, 2), "camera_height_mm": round(self.hc, 1),
+                "square_mm": self.S, "pieces": {k: list(v) for k, v in self.pieces.items()}}
+
+    def floor_point(self, f, r, z_mm):
+        """Board (f, r) where the camera ray through (f, r, z_mm) meets the sheet."""
+        t = self.hc / (self.hc - np.asarray(z_mm, float))
+        return self.fc + (np.asarray(f, float) - self.fc) * t, self.rc + (np.asarray(r, float) - self.rc) * t
+
+    def shadow(self, sq: int, piece: str) -> np.ndarray:
+        """Convex polygon (N, 2) in board (f, r): the sheet area the piece on sq hides from the camera."""
+        h, rb, rt = self.pieces[piece.upper()]
+        f0, r0 = chess.square_file(sq), chess.square_rank(sq) + 1
+        a = np.linspace(0, 2 * np.pi, self.cfg["n_circle"], endpoint=False)
+        cs, sn = np.cos(a), np.sin(a)
+        base = np.column_stack([f0 + rb / self.S * cs, r0 + rb / self.S * sn])
+        tf, tr = self.floor_point(f0 + rt / self.S * cs, r0 + rt / self.S * sn, h)
+        pts = np.concatenate([base, np.column_stack([tf, tr])]).astype(np.float32)
+        return cv2.convexHull(pts).reshape(-1, 2)
+
+    def coverage(self, sq: int, piece: str) -> np.ndarray:
+        """(64,) fraction of each OTHER square's core hidden by the piece on sq (0 for sq itself)."""
+        key = (int(sq), piece.upper())
+        if key not in self._cov:
+            poly = self.shadow(sq, piece)
+            lo, hi = poly.min(0), poly.max(0)
+            hw = 0.5 - self.cfg["core_inset"]
+            out = np.zeros(64)
+            k = 1000.0                                          # integer-friendly scale for cv2's polygon clipper
+            P = (poly * k).astype(np.float32)
+            for s in range(64):
+                if s == sq:
+                    continue
+                f, r = chess.square_file(s), chess.square_rank(s) + 1
+                if f + hw < lo[0] or f - hw > hi[0] or r + hw < lo[1] or r - hw > hi[1]:
+                    continue
+                Q = (np.array([[f - hw, r - hw], [f + hw, r - hw], [f + hw, r + hw], [f - hw, r + hw]]) * k)
+                area, _ = cv2.intersectConvexConvex(P, Q.astype(np.float32))
+                out[s] = float(area) / (2 * hw * k) ** 2
+            self._cov[key] = out
+        return self._cov[key]
+
+    def expected(self, board: chess.Board) -> np.ndarray:
+        """W (64, 3): allowed readings per square for this board (see the class docstring)."""
+        lo, hi = self.cfg["cov_lo"], self.cfg["cov_hi"]
+        W = np.zeros((64, 3))
+        over = np.zeros((64, 3))
+        for sq, pc in board.piece_map().items():
+            c = 1 if pc.color == chess.WHITE else 2
+            W[sq, c] = 1.0
+            over[:, c] = np.maximum(over[:, c], np.clip((self.coverage(sq, pc.symbol()) - lo) / (hi - lo), 0, 1))
+        empty = W.sum(1) == 0
+        W[empty, 0] = 1.0
+        W[empty, 1:] = over[empty, 1:]
+        return W
+
+
+def _allowed_logp(p: np.ndarray, W: np.ndarray) -> np.ndarray:
+    """(64,) log of the probability mass the reading puts on the readings W allows."""
+    return np.log(np.clip((p * W).sum(1), 1e-4, 1.0))
+
+
+def _delta_llr(delta, W0, Ws, c=TRANSITION):
+    """Per-square log-likelihood ratio 'the square changed' vs 'unchanged' from the frame-to-frame base-footprint delta
+    (patch_delta vs the frame of the last ACCEPTED board). Noise floor = median delta of the squares no candidate
+    touches; thr = max(delta_min_L, delta_ratio x floor); llr = (delta - thr/2) / (thr/4), clipped to +-cap.
+    NaN delta (an outlier square in the reference frame) = no evidence: llr 0. -> (llr (64,), thr, floor)"""
+    delta = np.asarray(delta, float)
+    known = np.isfinite(delta)
+    touched = np.zeros(64, bool)
+    for W in Ws:
+        touched |= np.abs(W - W0).sum(1) > 0.25
+    quiet = ~touched & known
+    floor = (float(np.median(delta[quiet])) if quiet.any() else float(np.median(delta[known])) if known.any() else 0.0)
+    thr = max(c["delta_min_L"], c["delta_ratio"] * floor)
+    llr = np.clip((np.where(known, delta, 0.0) - thr / 2) / (thr / 4), -c["cap"], c["cap"])
+    return np.where(known, llr, 0.0), thr, floor
+
+
+def _transition(W0, W, llr, c=TRANSITION) -> float:
+    """Transition score of one candidate board: sum of llr over the squares whose expected appearance it changes
+    (occupant, colour, or overhang), each weighted by how much it changes (<= 1). 'No move' scores 0."""
+    w = np.minimum(1.0, np.abs(W - W0).sum(1))
+    return float(c["weight"] * (w * llr).sum())
+
+
+def _candidates_px(board: chess.Board, parallax: ParallaxModel, promotion: str):
+    """[(move, labels, W)] for every legal move (one per promotion square pair)."""
+    out = []
+    for mv in board.legal_moves:
+        if mv.promotion and mv.promotion != PROMO[promotion]:
+            continue
+        b = board.copy(stack=False)
+        b.push(mv)
+        out.append((mv, labels_from_board(b), parallax.expected(b)))
+    return out
+
+
 # --------------------------------------------------------------------------- pure inference
 def score_candidates(board: chess.Board, logp: np.ndarray, promotion: str = "q"):
     """-> (none_score, none_labels, [(score, move, labels)] best first). One candidate per promotion square pair."""
@@ -80,9 +218,15 @@ def score_candidates(board: chess.Board, logp: np.ndarray, promotion: str = "q")
 
 
 def decide(board: chess.Board, probs: np.ndarray, promotion: str = "q", margin: float = 2.0,
-           min_conf: float = 0.6, max_disagree: int = 4, outlier=None) -> dict:
+           min_conf: float = 0.6, max_disagree: int = 4, outlier=None, parallax: ParallaxModel | None = None,
+           delta=None) -> dict:
     """Pure decision from a (64, 3) probability map. Returns an event dict (type: move / no_change / ambiguous /
-    unexplained / occluded)."""
+    unexplained / occluded). parallax (ParallaxModel): every candidate board is scored with its height-aware expected
+    readings (an empty square under a tall piece may read that piece's colour), and with delta ((64,) patch_delta vs the
+    last accepted frame) also with the transition score (the squares it changes must have changed). Without parallax:
+    the geometry-free exact-label likelihood (delta unused)."""
+    if parallax is not None:
+        return _decide_px(board, probs, promotion, margin, min_conf, max_disagree, outlier, parallax, delta)
     p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
     logp = np.log(p / p.sum(1, keepdims=True))
     obs = p.argmax(1)
@@ -105,6 +249,53 @@ def decide(board: chess.Board, probs: np.ndarray, promotion: str = "q", margin: 
     weak = [chess.square_name(i) for i in changed if p[i, best_lab[i]] < min_conf]
     base = dict(ev, uci=best_mv.uci(), san=board.san(best_mv), changed_squares=[chess.square_name(i) for i in changed],
                 disagree_best=dis_best, margin_vs_next=round(best_s - second_s, 2), margin_vs_none=round(best_s - s_none, 2))
+    if len(dis_best) > max_disagree or n_out > max_disagree:
+        return dict(base, type="occluded" if n_out > max_disagree else "unexplained",
+                    message=f"best legal move {base['san']} still leaves {len(dis_best)} squares unexplained")
+    if best_s - second_s < margin or best_s - s_none < margin or weak:
+        why = (f"weak squares {weak}" if weak else
+               f"runner-up {top[1]['san'] if len(top) > 1 else '-'} within {best_s - second_s:.1f} nats"
+               if best_s - second_s < margin else f"only {best_s - s_none:.1f} nats over no move")
+        return dict(base, type="ambiguous", message=why)
+    return dict(base, type="move", promotion=chess.piece_symbol(best_mv.promotion) if best_mv.promotion else None)
+
+
+def _decide_px(board, probs, promotion, margin, min_conf, max_disagree, outlier, parallax, delta) -> dict:
+    """decide() with the height-aware expected readings (+ transition score when delta is given)."""
+    p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
+    p = p / p.sum(1, keepdims=True)
+    obs = p.argmax(1)
+    none_lab, W0 = labels_from_board(board), parallax.expected(board)
+    cands = _candidates_px(board, parallax, promotion)
+    if not cands:
+        return {"type": "game_over", "result": board.result()}
+    llr = _delta_llr(delta, W0, [W for _, _, W in cands])[0] if delta is not None else None
+    s_none = float(_allowed_logp(p, W0).sum())
+    scored = []
+    for mv, lab, W in cands:
+        tr = _transition(W0, W, llr) if llr is not None else 0.0
+        scored.append((float(_allowed_logp(p, W).sum()) + tr, tr, mv, lab, W))
+    scored.sort(key=lambda c: -c[0])
+    best_s, best_tr, best_mv, best_lab, best_W = scored[0]
+    second_s = scored[1][0] if len(scored) > 1 else -np.inf
+    changed = np.where(best_lab != none_lab)[0]
+    dis_best = [chess.square_name(i) for i in np.where(best_W[AR, obs] < 0.5)[0]]
+    dis_none = [chess.square_name(i) for i in np.where(W0[AR, obs] < 0.5)[0]]
+    n_out = int(np.sum(outlier)) if outlier is not None else 0
+    top = [{"uci": m.uci(), "san": board.san(m), "score": round(s - s_none, 2), "transition": round(t, 2)}
+           for s, t, m, _, _ in scored[:3]]
+    ev = {"scores": {"none": 0.0, "top": top}, "disagree_none": dis_none, "parallax": True}
+    if s_none >= best_s:
+        if len(dis_none) > max_disagree or n_out > max_disagree:
+            return dict(ev, type="occluded", message=f"{len(dis_none)} squares differ but no legal move explains them "
+                                                       f"(hand over the board, or pieces knocked?)")
+        return dict(ev, type="no_change")
+    mass = (p * best_W).sum(1)
+    weak = [chess.square_name(i) for i in changed if mass[i] < min_conf]
+    over = [chess.square_name(i) for i in np.where((best_lab == 0) & (obs != 0) & (best_W[AR, obs] >= 0.5))[0]]
+    base = dict(ev, uci=best_mv.uci(), san=board.san(best_mv), changed_squares=[chess.square_name(i) for i in changed],
+                disagree_best=dis_best, overhang_squares=over, margin_vs_next=round(best_s - second_s, 2),
+                margin_vs_none=round(best_s - s_none, 2))
     if len(dis_best) > max_disagree or n_out > max_disagree:
         return dict(base, type="occluded" if n_out > max_disagree else "unexplained",
                     message=f"best legal move {base['san']} still leaves {len(dis_best)} squares unexplained")
@@ -145,12 +336,33 @@ def _arrival_squares(none_lab, obs, conf, move_labs, mover: int, orientation: st
     return out
 
 
+def _arrivals_px(W0, Ws, obs, conf, mover: int, p_strong: float, delta=None, thr=None) -> list:
+    """Height-aware arrivals: squares where the last legal board does NOT allow the mover's colour (empty and not under
+    an overhanging piece of that colour), that now read it with p >= p_strong, that some candidate board allows it on
+    (a piece arrives there OR a piece arriving in front of it overhangs it: Qxd3 explains a W reading on d2), and -- with
+    a delta -- whose base footprint changed since the last accepted board (a persistent misread is not an arrival)."""
+    can = np.zeros(64, bool)
+    for W in Ws:
+        can |= W[:, mover] >= 0.5
+    a = (W0[:, mover] < 0.5) & (obs == mover) & (conf >= p_strong) & can
+    if delta is not None and thr is not None:
+        d = np.asarray(delta, float)
+        a &= (d >= thr) | ~np.isfinite(d)              # NaN: no reference for that square -> no veto
+    return [int(s) for s in np.where(a)[0]]
+
+
 def strong_arrivals(board: chess.Board, probs: np.ndarray, orientation: str = "black",
-                    p_strong: float = TIER1["p_strong"]) -> list:
-    """Square indices that contradict 'no move' (see _arrival_squares): a 'no_change' read with any of them goes to
-    Tier 1 instead of being accepted."""
+                    p_strong: float = TIER1["p_strong"], parallax: ParallaxModel | None = None, delta=None) -> list:
+    """Square indices that contradict 'no move' (see _arrival_squares / _arrivals_px): a 'no_change' read with any of
+    them goes to Tier 1 instead of being accepted."""
     p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
     p = p / p.sum(1, keepdims=True)
+    if parallax is not None:
+        W0 = parallax.expected(board)
+        Ws = [W for _, _, W in _candidates_px(board, parallax, "q")]
+        thr = _delta_llr(delta, W0, Ws)[1] if delta is not None else None
+        mover = 1 if board.turn == chess.WHITE else 2
+        return _arrivals_px(W0, Ws, p.argmax(1), p.max(1), mover, p_strong, delta, thr)
     none_lab = labels_from_board(board)
     labs = []
     for mv in board.legal_moves:
@@ -231,8 +443,106 @@ def _delta_tiebreak(C, ruled_out, overhang, arrivals, none_lab, labs, names, del
     return [i], info, None
 
 
+def _engine_prior(engine, board, cands_mv, names, logit_wo, active, c):
+    """--engine-prior: Stockfish penalty (<= engine_cap nats) for the moves within engine_window of the best."""
+    prior = np.zeros(len(names))
+    order = np.argsort(-logit_wo)
+    mv_idx = [i for i in order if i > 0 and active[i]]
+    if engine is None or len(mv_idx) < 2 or logit_wo[mv_idx[0]] - logit_wo[mv_idx[1]] >= c["engine_window"]:
+        return prior, False
+    close = [i for i in mv_idx if logit_wo[mv_idx[0]] - logit_wo[i] < c["engine_window"]][:8]
+    cp = engine(board, [cands_mv[i] for i in close])
+    if not cp:
+        return prior, False
+    best_cp = max(cp.values())
+    for i in close:
+        if names[i] in cp:
+            prior[i] = -min(c["engine_cap"], (best_cp - cp[names[i]]) / c["engine_cp_per_nat"])
+    return prior, True
+
+
+def _recover_px(board, probs, outlier, promotion, engine, min_conf, max_outliers, parallax, delta, c) -> dict:
+    """Tier 1 with the height-aware expected readings (see recover; ParallaxModel; _transition)."""
+    p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
+    p = p / p.sum(1, keepdims=True)
+    obs, conf = p.argmax(1), p.max(1)
+    none_lab, W0 = labels_from_board(board), parallax.expected(board)
+    cands = _candidates_px(board, parallax, promotion)
+    if not cands:
+        return {"type": "game_over", "result": board.result()}
+    names = ["none"] + [m.uci() for m, _, _ in cands]
+    mvs = [None] + [m for m, _, _ in cands]
+    labs = [none_lab] + [lab for _, lab, _ in cands]
+    Ws = [W0] + [W for _, _, W in cands]
+    U = np.zeros(64, bool)                             # squares whose expected reading some legal move changes
+    for W in Ws[1:]:
+        U |= np.abs(W - W0).sum(1) > 0.25
+    suspects = [chess.square_name(i) for i in np.where(~U & (W0[AR, obs] < 0.5))[0]]
+    low = [chess.square_name(i) for i in np.where(conf < min_conf)[0]]
+    n_out = int(np.sum(outlier)) if outlier is not None else 0
+    score = np.array([float(_allowed_logp(p, W)[U].sum()) for W in Ws])      # masked rescoring
+    trans, tinfo, thr = np.zeros(len(Ws)), {}, None
+    if delta is not None:
+        llr, thr, floor = _delta_llr(delta, W0, Ws[1:], c)
+        trans = np.array([0.0] + [_transition(W0, W, llr, c) for W in Ws[1:]])
+        tinfo = {"delta_floor": round(floor, 2), "delta_thr": round(thr, 2)}
+    mover = 1 if board.turn == chess.WHITE else 2
+    arrivals = _arrivals_px(W0, Ws[1:], obs, conf, mover, c["p_strong"], delta, thr)
+    active = np.ones(len(Ws), bool)
+    excluded = {}
+    C = [i for i in range(1, len(Ws)) if all(Ws[i][a, mover] >= 0.5 for a in arrivals)] if arrivals else []
+    if C:
+        active[:] = False
+        active[C] = True
+        excluded["none"] = "new {} piece on {}".format(
+            CLASSES[mover], ", ".join(f"{chess.square_name(a)} (p {conf[a]:.2f})" for a in arrivals))
+    prior, engine_used = _engine_prior(engine, board, mvs, names, score + trans, active, c)
+    logit = score + trans + prior
+    act = np.where(active)[0]
+    post = np.zeros(len(Ws))
+    post[act] = _softmax(logit[act])
+    order = act[np.argsort(-logit[act])]
+    b = order[0]
+    r = order[1] if len(order) > 1 else None
+    best_move_logit = max(logit[i] for i in act if i > 0) if any(i > 0 for i in act) else -np.inf
+    top = [{"uci": names[i], "san": "no move" if i == 0 else board.san(mvs[i]),
+            "posterior": round(float(post[i]), 4), "score": round(float(score[i] - score[0]), 2),
+            "transition": round(float(trans[i]), 2), "prior": round(float(prior[i]), 2)} for i in order[:4]]
+    over = [chess.square_name(i) for i in np.where((labs[b] == 0) & (obs != 0) & (Ws[b][AR, obs] >= 0.5))[0]]
+    ev = {"recovered": "tier1", "parallax": True, "posterior": round(float(post[b]), 4), "suspect_squares": suspects,
+          "low_conf_squares": low, "top": top, "engine_prior": engine_used, "overhang_squares": over,
+          "margin_vs_next": round(float(logit[b] - logit[r]), 2) if r is not None else None, **tinfo}
+    if arrivals:
+        ev.update(arrivals=[chess.square_name(a) for a in arrivals], excluded=excluded)
+    if len(suspects) > c["max_suspect"] or n_out > max_outliers:
+        return dict(ev, type="occluded", message=f"{len(suspects)} squares no legal move explains "
+                                                 f"(> {c['max_suspect']}): hand over the board / pieces knocked?")
+    changed = np.where(labs[b] != none_lab)[0]
+    mass = (p * Ws[b]).sum(1)
+    weak = [chess.square_name(i) for i in changed if mass[i] < c["min_p_changed"]]
+    if b == 0:
+        if post[0] >= c["p_accept"] and logit[0] - best_move_logit >= c["margin"]:
+            return dict(ev, type="no_change")
+    else:
+        mv = mvs[b]
+        if (post[b] >= c["p_accept"] and (r is None or logit[b] - logit[r] >= c["margin"])
+                and (not active[0] or logit[b] - logit[0] >= c["margin"]) and not weak):
+            return dict(ev, type="move", uci=mv.uci(), san=board.san(mv),
+                        changed_squares=[chess.square_name(i) for i in changed],
+                        promotion=chess.piece_symbol(mv.promotion) if mv.promotion else None)
+    disputed = set(suspects) | set(low)
+    for i in [k for k in order if k > 0][:4 if C else 2]:
+        disputed |= {chess.square_name(j) for j in np.where(np.abs(Ws[i] - W0).sum(1) > 0.25)[0]}
+    why = (f"weak squares {weak}" if weak else
+           f"P({top[0]['san']}) = {post[b]:.3f} < {c['p_accept']}" if post[b] < c["p_accept"] else
+           f"{top[0]['san']} only {logit[b] - logit[r]:.1f} nats over {top[1]['san']}" if r is not None else
+           f"{top[0]['san']}: only {logit[b] - logit[0]:.1f} nats over no move")
+    return dict(ev, type="needs_verify", disputed_squares=sorted(disputed, key=chess.parse_square), message=why)
+
+
 def recover(board: chess.Board, probs: np.ndarray, outlier=None, promotion: str = "q", engine=None,
-            min_conf: float = 0.6, max_outliers: int = 4, orientation: str = "black", delta=None, **kw) -> dict:
+            min_conf: float = 0.6, max_outliers: int = 4, orientation: str = "black", delta=None,
+            parallax: ParallaxModel | None = None, **kw) -> dict:
     """Tier 1. Scores EVERY legal move (+ no move) first, then masks the likelihood to the union U of squares that some
     legal move changes. A square outside U that disagrees with the last legal board cannot be explained by any legal
     move: it is a 'suspect' (finger, shadow, isolated misread) and no longer blocks acceptance (at most max_suspect).
@@ -250,8 +560,16 @@ def recover(board: chess.Board, probs: np.ndarray, outlier=None, promotion: str 
     delta (optional, (64,) patch_delta vs the frame of the last accepted board): when EVERY arrival-explaining move is
     ruled out, the one move whose vacated square visibly changed (>= max(delta_min_L, delta_ratio x median delta of
     untouched occupied squares)) and sits behind a piece wins; no / several / partly changed from-squares, an
-    unchanged arrival square, or no overhang geometry -> needs_verify (this also vetoes the unique-move rule)."""
-    c = {**TIER1, **kw}
+    unchanged arrival square, or no overhang geometry -> needs_verify (this also vetoes the unique-move rule).
+
+    parallax (ParallaxModel, Option C): the overhang rules above are replaced by the height-aware expected readings of
+    EACH candidate board (a tall piece arriving on d3 explains a W reading on d2; a vacated square under a piece's body
+    may read that piece) and, with delta, every candidate also gets the transition score (_transition: the squares whose
+    appearance it changes must have changed since the last accepted board, the others must not) -- soft evidence in
+    the posterior instead of the hard delta tie-break. Same acceptance thresholds."""
+    c = {**TIER1, **TRANSITION, **kw}
+    if parallax is not None:
+        return _recover_px(board, probs, outlier, promotion, engine, min_conf, max_outliers, parallax, delta, c)
     p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
     p = p / p.sum(1, keepdims=True)
     logp = np.log(p)
@@ -410,8 +728,15 @@ class GameStateTracker:
                  engine=None, second_view: SecondView | None = None, return_tol_deg: float = 1.0,
                  settle_s: float = cvn.VISION_DEFAULTS["settle_s"],
                  settle_frames: int = cvn.VISION_DEFAULTS["settle_frames"],
-                 settle_warn_s: float = cvn.VISION_DEFAULTS["settle_warn_s"]):
+                 settle_warn_s: float = cvn.VISION_DEFAULTS["settle_warn_s"], parallax="auto"):
         self.clf, self.proj = classifier, projector
+        if isinstance(parallax, str) and parallax == "auto":    # height-aware model from the projector's geometry
+            try:
+                parallax = ParallaxModel.from_projector(projector) if hasattr(projector, "camera_in_board") else None
+            except Exception as e:                                 # no metric geometry: geometry-free overhang rules
+                print(f"NOTE: no height-aware parallax model ({type(e).__name__}: {e}): one-rank overhang rules", flush=True)
+                parallax = None
+        self.parallax: ParallaxModel | None = parallax
         self.engine, self.second_view, self.return_tol_deg = engine, second_view, return_tol_deg
         self.tier2_done = False             # at most one Tier-2 trip per stable board state (reset by human motion)
         self.board = chess.Board(fen) if fen else chess.Board()
@@ -430,6 +755,7 @@ class GameStateTracker:
         self.history: list = []
         self.n_eval = 0
         self.ref_L, self.ref_fen = None, None   # patch_L of the last frame ACCEPTED as self.board (patch_delta reference)
+        self.ref_mask = None                    # its outlier squares (parallax mode): no delta evidence there
         self._proj_epoch = 0                    # bumped when the projection changes (references become invalid)
         self.settle_s, self.settle_frames, self.settle_warn_s = float(settle_s), int(settle_frames), float(settle_warn_s)
         self.settling = False                   # after 'occluded' / 'lighting_changed': wait for a clean window
@@ -441,7 +767,8 @@ class GameStateTracker:
         self._mask_small = cv2.resize(m.astype(np.uint8), None, fx=0.25, fy=0.25, interpolation=cv2.INTER_NEAREST) > 0
         if log_dir:
             log_dir.mkdir(parents=True, exist_ok=True)
-            self._log("start", fen=self.board.fen(), projection=projector.refine_source if projector.h_valid() else "FK")
+            self._log("start", fen=self.board.fen(), projection=projector.refine_source if projector.h_valid() else "FK",
+                      parallax=self.parallax.describe() if self.parallax is not None else None)
 
     # ------------------------------------------------------------------ logging
     def _log(self, kind, **data):
@@ -514,10 +841,11 @@ class GameStateTracker:
         delta = self.patch_delta(res)
         if res.get("photometric_ok", True):
             ev = decide(self.board, res["probs"], self.promotion, self.margin, self.min_conf, self.max_disagree,
-                        res["outlier"])
+                        res["outlier"], parallax=self.parallax, delta=delta)
             n_low = int((np.asarray(res["probs"]).max(1) < self.min_conf).sum())
             if ev["type"] in ("ambiguous", "unexplained", "occluded") or (ev["type"] == "no_change" and (
-                    1 <= n_low <= 2 or strong_arrivals(self.board, res["probs"], self.orientation))):
+                    1 <= n_low <= 2 or strong_arrivals(self.board, res["probs"], self.orientation,
+                                                       parallax=self.parallax, delta=delta))):
                 ev = self.tier1(res, delta, engine=engine)
         else:   # lighting / exposure no longer matches the baseline: never infer a move from such a frame
             ev = {"type": "lighting_changed", "message": f"L*_now = {res['photometric_raw'][0]:.2f} x baseline "
@@ -573,10 +901,10 @@ class GameStateTracker:
         fen_before = self.board.fen()
         if ev["type"] == "move":
             self.board.push(chess.Move.from_uci(ev["uci"]))
-        accepted = ev["type"] == "move" or (ev["type"] == "no_change" and not ev.get("recovered")
-                                            and not np.any(res.get("outlier", False)))
+        accepted, mask = self._reference_ok(ev, res)
         if accepted and res.get("patch_L") is not None and self._proj_epoch == epoch:
             self.ref_L, self.ref_fen = np.array(res["patch_L"], np.float32), self.board.fen()
+            self.ref_mask = mask
         ev.update(fen_before=fen_before, fen=self.board.fen(), gain=round(res["gain"], 3), ply=len(self.board.move_stack))
         self.last_result, self.last_event = res, ev
         self.n_eval += 1
@@ -605,17 +933,35 @@ class GameStateTracker:
     def orientation(self) -> str:
         return str(getattr(self.proj, "orientation", "black"))
 
+    def _reference_ok(self, ev: dict, res: dict):
+        """Is this read's frame the new patch_delta reference? -> (ok, mask). Accepted moves and plain no_change reads.
+        Geometry-free: a no_change frame with any outlier square is not a reference. With the parallax model a few
+        outlier squares (<= max_disagree; typically empty squares under a leaning piece, e.g. d2 under a d3 pawn) are
+        masked instead -- they give no delta evidence, every other square does."""
+        out = np.asarray(res.get("outlier") if res.get("outlier") is not None else np.zeros(64, bool), bool)
+        n = int(out.sum())
+        mask = out.copy() if (self.parallax is not None and n) else None
+        if ev["type"] == "move":
+            return True, mask
+        if ev["type"] != "no_change" or ev.get("recovered"):
+            return False, None
+        if n == 0:
+            return True, None
+        return (True, mask) if self.parallax is not None and n <= self.max_disagree else (False, None)
+
     def patch_delta(self, res):
-        """(64,) appearance change vs the frame of the last accepted board, or None (no / stale reference)."""
+        """(64,) appearance change vs the frame of the last accepted board, or None (no / stale reference). Squares
+        that were outliers in the reference frame are NaN (parallax mode only; see _reference_ok)."""
         L = res.get("patch_L")
         if L is None or self.ref_L is None or self.ref_fen != self.board.fen() or np.shape(L) != self.ref_L.shape:
             return None
-        return patch_delta(L, self.ref_L)
+        d = patch_delta(L, self.ref_L)
+        return np.where(self.ref_mask, np.nan, d) if self.ref_mask is not None else d
 
     def tier1(self, res, delta=None, engine=_OWN_ENGINE) -> dict:
         eng = self.engine if engine is _OWN_ENGINE else engine
         return recover(self.board, res["probs"], res.get("outlier"), self.promotion, eng, self.min_conf,
-                       self.max_disagree, orientation=self.orientation, delta=delta)
+                       self.max_disagree, orientation=self.orientation, delta=delta, parallax=self.parallax)
 
     def tier2(self, ev1: dict, res: dict, empty_hint=None, delta=None) -> dict:
         """needs_verify -> second view (motion) or verify_manual; fused reading accepted only if it resolves to a legal
@@ -646,11 +992,13 @@ class GameStateTracker:
             return dict(ev1, type="unresolved", tier2=info, message="verify view: lighting differs from its baseline")
         fused, used = fuse(res, r2, disputed)
         info.update(verify_used=used, disputed_squares=disputed)
-        ev = decide(self.board, fused, self.promotion, self.margin, self.min_conf, self.max_disagree)
+        ev = decide(self.board, fused, self.promotion, self.margin, self.min_conf, self.max_disagree,
+                    parallax=self.parallax, delta=delta)
         if ev["type"] not in ("move", "no_change") or (
-                ev["type"] == "no_change" and strong_arrivals(self.board, fused, self.orientation)):
+                ev["type"] == "no_change" and strong_arrivals(self.board, fused, self.orientation,
+                                                              parallax=self.parallax, delta=delta)):
             ev = recover(self.board, fused, None, self.promotion, self.engine, self.min_conf, self.max_disagree,
-                         orientation=self.orientation, delta=delta)
+                         orientation=self.orientation, delta=delta, parallax=self.parallax)
         if ev["type"] in ("move", "no_change"):
             res["probs"] = fused                                   # overlay shows the fused reading
             return dict(ev, recovered="tier2", tier2=info)
@@ -742,7 +1090,7 @@ def run_live(args):
     tr = GameStateTracker(clf, proj, fen=args.fen, promotion=args.promotion, log_dir=od, engine=engine,
                           second_view=second, return_tol_deg=float(cvn.motion_cfg()["return_tol_deg"]),
                           settle_s=float(vcfg["settle_s"]), settle_frames=int(vcfg["settle_frames"]),
-                          settle_warn_s=float(vcfg["settle_warn_s"]))
+                          settle_warn_s=float(vcfg["settle_warn_s"]), parallax=None if args.no_parallax else "auto")
     tr._log("camera", **cvn.camera_controls_to_store(cam))
     first, _ = cvn.average_frames(cap, 3)                # start-up check: does the camera still match the baseline?
     r0 = clf.classify(first, proj, empty_hint=labels_from_board(tr.board) == 0)
@@ -819,7 +1167,7 @@ def run_replay(args):
     od = cvn.out_dir("replay")
     engine = StockfishPrior() if args.engine_prior else None
     tr = GameStateTracker(clf, proj, fen=args.fen or start.get("fen"), promotion=args.promotion, log_dir=od,
-                          save_frames=False, engine=engine)
+                          save_frames=False, engine=engine, parallax=None if args.no_parallax else "auto")
     for r in rows:
         ev = tr.evaluate(cv2.imread(str(d / r["file"])), r["t"])
         print(f"{r['file']}: {ev['type']:10s} {ev.get('san', '')}  {ev.get('message', '')}")
@@ -839,6 +1187,8 @@ def main():
     ap.add_argument("--allow-motion", action="store_true", help="Tier 2: move watch_pose -> verify_pose -> watch_pose "
                                                                 "(asks for a typed MOVE confirmation first)")
     ap.add_argument("--replay", metavar="DIR", help="re-run on the frames saved by a live session")
+    ap.add_argument("--no-parallax", action="store_true", help="geometry-free one-rank overhang rules instead of the "
+                                                               "height-aware model (board.yaml piece_heights_mm)")
     args = ap.parse_args()
     run_replay(args) if args.replay else run_live(args)
 

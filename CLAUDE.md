@@ -115,3 +115,60 @@
 ### Stage 2: Hardened Two-Tier Recovery (`game_state_tracker.py`)
 - **Tier 1 (Pure Logic):** Score ALL `board.legal_moves` before masked rescoring (no premature K=8 truncation); allow `max_suspect <= 2` untouched squares; auto-accept when `P(best) >= 0.97`, margin `>= 3.0 nats` over runner-up and no-move, and changed squares `p >= 0.5`; optional `--engine-prior` capped at 1.5 nats within 3 nats.
 - **Tier 2 (Second View):** Ship `verify_manual` first (`arm_motion` unimported unless `--allow-motion` + typed `MOVE`). Gate oblique `verify_pose` overrides behind legal-move validation so diagonal piece projection cannot create ghost pieces. In `PoseMover`, validate live `Present_Position` before every move, use unidirectional `+5 deg` approach ramp with `1.0 deg` return tolerance (`h_valid()`), and stop/hold immediately without blocking `input()` on Ctrl-C/error.
+
+---
+
+## State Update — 2026-12-09 (`checkpoint-vision-64x64` → Option A + C: 3D Column + Height-Aware Parallax)
+
+### Current Checkpoint (`checkpoint-vision-64x64`)
+- **Board:** 30.0 mm squares, cream/tan A3 sheet taped flat on the floor (`board.yaml` `board_height_mm: -35.0` = sheet 35 mm below the robot base plane; piece heights and the 3D vision model use z = 0 at the sheet). `auto_7x7` refinement (0.34 px homography RMS, 84.5 px border margin); `watch_pose` in `custom/config/poses.yaml`.
+- **Camera:** `vision_controls.mode: fixed` (`exposure_time_absolute: 210`, `gain: 15`, `white_balance_temperature: 4600`, `gamma: 135`, `backlight_compensation: 0`), applied manual flags first (`auto_exposure=1`, 0.25 fallback; `white_balance_automatic=0`; v4l2-ctl fallback) with readback verification (`verified: True`).
+- **Classifier:** `per_colour_lts` photometric fit (gain ~0.983, offset ~-0.60). Hardened `_fit_gate`: it excludes nominal empties that fail Stage 1, and it disables a colour's gate when `pieces_under_gate` is non-empty. 100.0 % (64/64) on `--calibrate-start` and `--test`.
+- **Tracker:** Tier 1 plus the settle gate (`settle_s 0.8`, `settle_frames 5`, `settle_warn_s 10.0`). Verified through 11.5 live moves (`game_20261209_214744`).
+
+### Invariants
+- Never modify `upstream/so101-chess/`. Custom code lives in `custom/`; tests live in `tests/test_vision_custom.py`.
+- `square_classifier.py` releases servo torque on exit (`close(release_torque=True)`), so `wrist_flex` sags. **Always run `python custom/scripts/torque_lock.py --lock-now` immediately after any `square_classifier.py` invocation**, and before setting up pieces or running `game_state_tracker.py`.
+- Keep `vision_controls.mode: fixed` (exposure 210). `auto_then_lock` settled too dark (184).
+
+### Measured Piece Heights (incl. the +3 mm ruler offset)
+- K 58.0, Q 56.0, B 46.0, R 36.0, N 33.0, P 29.0 mm. Stored as `board.yaml piece_heights_mm`, with defaults in `common_vision.PIECE_HEIGHTS_MM` (`piece_heights_mm()` refuses unknown pieces).
+- Base/top silhouette radii (`common_vision.PIECE_RADII_MM`) are **estimates, not measured**. Override them with `board.yaml piece_radii_mm: {Q: [base, top], ...}`.
+
+### Option A + C (IMPLEMENTED 2026-12-09; offline-verified; awaiting hardware adoption)
+
+**Root cause of the move-12 misread (`game_20261209_214744`, `frame_057`)**
+- **Geometry:** the camera is behind rank 8, at board (f 3.04, r 9.52), 330 mm above the sheet. Ranks are 1-indexed in `BoardProjector` (f, r) coordinates.
+- **What the classifier saw:** after 12. Qxd3, the 56 mm queen on d3 projects over d2's floor (0.96 of d2's core). The classifier read d1 `.`, d2 W 1.00 and d3 W 1.00, so **d3 was not read as empty**.
+- **Why Tier 1 chose Qd2:** its arrival rule checked d2's front square in the *pre-move* board (a 29 mm black pawn) instead of the *candidate* board (the 56 mm queen). It therefore counted d2 as a new white piece and accepted 12. Qd2.
+- **12... Rb1:** rejected afterwards because the tracked board was already wrong. The completed Rb1 is not in the saved frames: `frame_060` is a hand, and `frame_061` still shows the rook on b8.
+
+**Option A: `square_classifier.py`, `feature_mode: 3d_column`**
+- **Features:** the base footprint (z 0–6 mm, the existing features) plus an upright column above each square centre. The column has 9 bins at z 6–30 mm, ±0.12 square across, sampled with `BoardProjector.board_to_pixel(x, y, z)`. Each bin is compared with the empty board at the same pixels, giving `col_med` and `col_frac`.
+- **Column empty gate:** floors `col_med 6.0`, `col_frac 0.45`, with a `pieces_under_gate` guard per square colour.
+- **Why it works:** an empty square behind a tall piece still shows a clean column above the piece's head. Real d2 under the queen: dE 52 / 35 at 6 / 9 mm, ≤ 5 from 12 mm up.
+- **Old baselines:** they load as `flat` with a NOTE. Adopt the new mode with `square_classifier.py --train-from custom/vision/output/calib_20261209_214606`. This runs offline but **overwrites `empty_board_baseline.json`**.
+
+**Option C: `game_state_tracker.py`** (on by default; `--no-parallax` gives the old one-rank rules)
+- **Parallax model:** `ParallaxModel` builds per-candidate expected readings W from `BoardProjector.camera_in_board()` and the piece heights. An empty square may read `empty` or the colour of a piece overhanging it, weighted by coverage.
+- **Arrivals:** judged against each candidate board's own tall pieces.
+- **Transition score:** the base-footprint patch delta against the last accepted frame. That reference frame is kept with its outlier squares masked (NaN = no evidence) instead of being discarded. Previously any outlier dropped the reference, so the delta never fired on an oblique board.
+
+**Results (offline)**
+- **Real replay** (61 saved frames):
+  - flat, no parallax: reproduces Qd2;
+  - parallax only: all 23 moves correct;
+  - 3d only: all 23 correct;
+  - 3d + parallax: all 23 correct. At `frame_057` the margin is 16.8 nats, with transition Qxd3 9.0 vs Qd2 6.0. `unresolved` / `verify_manual` reads drop from 9 to 1 (`frame_027`, a mid-move frame).
+- **Synthetic rig** (tests 20–22: the real rig's homography and intrinsics, Staunton-profile pieces):
+  - `3d_column` reads d3 W and d2 `.` (64/64), while flat reads d2 W;
+  - the tracker accepts Qxd3 and then Rb1 directly;
+  - flat with the one-rank rules reproduces Qd2.
+
+**Caveat:** the column gate's margin is thin for this geometry. The real queen hides 2–3 of d2's 9 column bins, and the gate fails at about half. Option C is the primary fix; Option A is the second line of defence.
+
+**Next (hardware, one step at a time)**
+1. `--train-from custom/vision/output/calib_20261209_214606` (offline; overwrites the baseline).
+2. `torque_lock.py --lock-now`.
+3. `square_classifier.py --test` on a set position (then `torque_lock.py --lock-now` again).
+4. A test game with the default parallax.

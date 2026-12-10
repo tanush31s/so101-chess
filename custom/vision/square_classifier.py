@@ -26,6 +26,15 @@ Use:
   --lock-camera                           re-lock the baseline's own camera controls, read them back + verify, check the
                                           cleared board still matches the baseline, store the complete control record
 
+3D sampling (feature_mode '3d_column', default for new baselines; older 'flat' baselines still load, with a note):
+  base footprint  the 9 features below, on the square's rectified core at the contact plane (z = 0..6 mm band)
+  upright column  the vertical axis above the square centre, z = 6..30 mm (BoardProjector.board_to_pixel), compared pixel
+                  for pixel with the empty board: col_med (median dE over 9 height bins), col_frac (bins with dE > 10).
+                  Column gate: a clean column means EMPTY even when the base footprint is covered by a taller piece one
+                  rank toward the camera (Qd3 over d2); thresholds from the training empties, floors col_med 6 /
+                  col_frac 0.45, disabled per square type if any start piece would pass it (pieces_under_gate).
+  --feature-mode flat                     (--calibrate-empty / --train-from) the previous base-footprint-only model
+
 Features (per square, on its 32 x 32 rectified patch, after a robust global brightness gain vs the baseline; every
 difference is shift-tolerant: a pixel is compared with the best-matching baseline pixel within +-SHIFT_PX, so a sheet
 that crept a couple of pixels does not turn grid lines / printed dots into "change").
@@ -87,6 +96,46 @@ DE_TAU = 10.0          # dE threshold for a "changed" pixel
 TEMPERATURE = 3.0      # naive-Bayes features are correlated: soften the log-likelihoods
 SQUARES = all_squares()
 LIGHT = np.array([(f + r) % 2 == 0 for _, f, r in SQUARES])   # h1 light, a1 dark
+
+# 3D sampling (feature_mode "3d_column"). The base features above are the square's BASE FOOTPRINT: the rectified core
+# on the contact plane (z = 0; over the base band z = 0..6 mm a point moves <= 0.19 rank, inside the 0.18 inset). The
+# UPRIGHT COLUMN samples the vertical axis above the square centre, z = 6..30 mm (BoardProjector.board_to_pixel), and is
+# compared pixel-for-pixel with the empty board. A piece standing on the square fills its own column; a tall piece one
+# rank toward the camera only hides the column's bottom (a 56 mm queen on d3: z < ~10 mm of d2's column) and a piece one
+# rank farther only shows through its top (z > ~21 mm), so the median over the column stays clean for an EMPTY square
+# whose base is covered by a neighbour's body (measured, game_20261209_214744: empty d2 behind Qd3 median dE 4; pieces
+# 24-68; empties 1-3). Column gate: a square whose column is clean is '.', whatever its base reads.
+FEATURE_MODE = "3d_column"                    # new baselines; "flat" = older baselines (base features only)
+COLUMN = {"z_mm": [6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 27.0, 30.0], "half_width": 0.12, "n_w": 5,
+          "shift_px": 2}
+COLUMN_FEATURES = ("col_med", "col_frac")      # median dE over the column bins; fraction of bins with dE > DE_TAU
+COL_GATE_FLOORS = {"col_med": 6.0, "col_frac": 0.45}   # < half the column changed: occlusion / bleed only
+SPINE_MIN_BINS = 5     # fewer valid (in-frame) column bins: no column reading for that square
+SPINE_MAX_SHIFT_PX = 3.0   # the stored column pixels must match the current projection within this, else no column gate
+
+
+def _sample(img: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    """Bilinear samples of a BGR image at float pixel coordinates uv (..., 2) -> (..., 3) uint8."""
+    flat = np.asarray(uv, np.float32).reshape(1, -1, 2)
+    out = cv2.remap(img, np.ascontiguousarray(flat[..., 0]), np.ascontiguousarray(flat[..., 1]), cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REPLICATE)
+    return out.reshape(np.shape(uv)[:-1] + (3,))
+
+
+def spine_uv(projector, column: dict = COLUMN) -> np.ndarray:
+    """Pixels of every square's upright column: (64, n_z, n_w, 2) -- the vertical axis above the square centre at
+    column['z_mm'], +-half_width squares across the file direction."""
+    z = np.asarray(column["z_mm"], float)
+    u = np.linspace(-column["half_width"], column["half_width"], column["n_w"])
+    fs = np.array([f for _, f, _ in SQUARES], float)[:, None, None] + u[None, None, :]
+    rs = np.array([r for _, _, r in SQUARES], float)[:, None, None] + 0 * u[None, None, :]
+    zz = np.broadcast_to(z[None, :, None], (64, len(z), len(u)))
+    return projector.board_to_pixel(np.broadcast_to(fs, zz.shape), np.broadcast_to(rs, zz.shape), zz).astype(np.float32)
+
+
+def _spine_shifts(column: dict = COLUMN):
+    s = int(column["shift_px"])
+    return [(dx, dy) for dy in (-s, 0, s) for dx in (-s, 0, s)]
 
 
 def start_labels() -> np.ndarray:
@@ -167,6 +216,7 @@ class SquareClassifier:
     def __init__(self, base: dict | None = None, arrays: dict | None = None):
         self.base = base or {}
         self.arr = arrays or {}
+        self.last_column = self.last_spine = None          # set by features() in 3d_column mode
 
     # ------------------------------------------------------------------ persistence
     @classmethod
@@ -180,11 +230,21 @@ class SquareClassifier:
         arrays = dict(np.load(npz)) if npz.exists() else {}
         clf = cls(base, arrays)
         clf.check_capture()
+        src = base.get("source") or "custom/vision/output/calib_<ts>"
         if base.get("photometric_fit") != PHOTOMETRIC_FIT:
             print(f"WARNING: {common.rel(path)} was built with an older photometric fit (now '{PHOTOMETRIC_FIT}'): its "
                   f"features no longer match. Re-capture (--calibrate-empty, --calibrate-start) or retrain from its "
-                  f"frames: --train-from {base.get('source') or 'custom/vision/output/calib_<ts>'}", flush=True)
+                  f"frames: --train-from {src}", flush=True)
+        if clf.mode != FEATURE_MODE:
+            print(f"NOTE: {common.rel(path)} is a '{clf.mode}' baseline (base footprint only, no 3D column gate): an "
+                  f"empty square behind a tall piece can read as that piece. Retrain offline (no camera) to enable "
+                  f"'{FEATURE_MODE}': python custom/vision/square_classifier.py --train-from {src}", flush=True)
         return clf
+
+    @property
+    def mode(self) -> str:
+        """'3d_column' (base footprint + upright column) or 'flat' (baselines saved before the column features)."""
+        return self.base.get("feature_mode", "flat")
 
     def save(self, path: Path | None = None, pose: str | None = None):
         path = Path(path) if path else cvn.baseline_path(pose or self.base.get("pose", "watch_pose"))
@@ -215,6 +275,11 @@ class SquareClassifier:
             raise SystemExit(f"empty_board_baseline was built with features {self.base.get('features')}; this code "
                              f"uses {list(FEATURES)}.\nRetrain from the saved frames (no camera needed):\n"
                              f"  python custom/vision/square_classifier.py --train-from {src}")
+        if self.mode == FEATURE_MODE and ("base_spine_lab" not in self.arr or "spine_uv" not in self.arr):
+            src = self.base.get("source") or "custom/vision/output/calib_<ts>"
+            raise SystemExit(f"empty_board_baseline says feature_mode '{FEATURE_MODE}' but its .npz has no column "
+                             f"baseline: retrain (no camera needed): python custom/vision/square_classifier.py "
+                             f"--train-from {src}")
 
     @property
     def trained(self) -> bool:
@@ -258,8 +323,48 @@ class SquareClassifier:
         edge_frac = (_grad_mag(lab[..., 0])[:, CORE] > thr[:, None]).mean(1)
         self.last_gain, self.last_offset, self.last_photometric_raw = gain, offset, raw
         self.last_L = lab[..., 0].astype(np.float32)                    # normalised L* patches (patch_delta)
+        self.last_column, self.last_spine = (self.column_features(frame, projector, gain, offset)
+                                             if self.mode == FEATURE_MODE else (None, None))
         return np.column_stack([d_core, d_full, frac_core, d_grad, dL_core, L_chg, C_chg,
                                 p90_L_diff, edge_frac]).astype(np.float64)
+
+    def _spine_pixels(self, projector) -> np.ndarray | None:
+        """The stored column pixels (the baseline was sampled there), or None if the projection moved > SPINE_MAX_SHIFT_PX
+        since calibration (then the column cannot be compared with the empty board pixel for pixel)."""
+        uv0 = self.arr["spine_uv"]
+        uv = spine_uv(projector, self.base.get("column", COLUMN))
+        if uv.shape != uv0.shape or float(np.abs(uv - uv0).max()) > SPINE_MAX_SHIFT_PX:
+            if not getattr(self, "_warned_spine", False):
+                print("WARNING: the projection differs from the calibration's (arm moved?): 3D column gate off "
+                      "(re-run --calibrate-empty at this pose)", flush=True)
+                self._warned_spine = True
+            return None
+        return uv0
+
+    def column_features(self, frame, projector, gain: float = 1.0, offset: float = 0.0):
+        """-> ((64, 2) [col_med, col_frac] (NaN = no column reading), (64, n_z) per-height dE profile).
+        dE per column pixel vs the empty board at the same pixel (best of a 3x3 grid of +-shift_px offsets, as the base
+        differencing), median over the samples across each height bin; L* normalised with the frame's photometric fit."""
+        uv = self._spine_pixels(projector)
+        nz = len(self.base.get("column", COLUMN)["z_mm"])
+        if uv is None:
+            return np.full((64, 2), np.nan), np.full((64, nz), np.nan)
+        cur = _lab(_sample(frame, uv))
+        cur[..., 0] = (cur[..., 0] - offset) / gain
+        dE = np.sqrt(((cur[None] - self.arr["base_spine_lab"]) ** 2).sum(-1)).min(0)      # (64, nz, nw)
+        prof = np.median(dE, axis=2)
+        h, w = frame.shape[:2]
+        s = float(self.base.get("column", COLUMN)["shift_px"])
+        inside = ((uv[..., 0] >= s) & (uv[..., 0] <= w - 1 - s) & (uv[..., 1] >= s) & (uv[..., 1] <= h - 1 - s)).all(2)
+        prof = np.where(inside, prof, np.nan)
+        n_ok = inside.sum(1)
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN rows (no column reading) -> NaN
+            med = np.nanmedian(np.where(n_ok[:, None] >= SPINE_MIN_BINS, prof, np.nan), axis=1)
+            frac = np.nansum(prof > DE_TAU, axis=1) / np.maximum(n_ok, 1)
+        frac = np.where(n_ok >= SPINE_MIN_BINS, frac, np.nan)
+        return np.column_stack([med, frac]), prof
 
     def photometric(self, lab: np.ndarray, empty_hint=None, clip=None):
         """L_cur ~= gain * L_base + offset, fitted on per-square medians of squares believed empty (else all squares,
@@ -327,7 +432,8 @@ class SquareClassifier:
         return best
 
     # ------------------------------------------------------------------ calibration
-    def calibrate_empty(self, frames, projector: BoardProjector, locked: dict | None = None, source: str = ""):
+    def calibrate_empty(self, frames, projector: BoardProjector, locked: dict | None = None, source: str = "",
+                        feature_mode: str = FEATURE_MODE):
         med = np.median(np.stack(frames), 0).astype(np.uint8)
         lab, base_clip = self._patches(med, projector, with_clip=True)
         lab_pad = _lab(projector.rectify_all(med, N + 2 * SHIFT_PX, MARGIN_PAD))
@@ -351,8 +457,19 @@ class SquareClassifier:
                      "square_type": {SQUARES[i][0]: ("light" if LIGHT[i] else "dark") for i in range(64)},
                      "square_L": {SQUARES[i][0]: round(float(L_sq[i]), 2) for i in range(64)},
                      "light_dark_check": {"ok": bool(light_ok and not mis), "mismatched": mis},
-                     "features": list(FEATURES), "classes": list(CLASSES)}
-        self.arr["empty_feats"] = np.stack([self.features(f, projector) for f in frames])     # (k, 64, F)
+                     "features": list(FEATURES), "classes": list(CLASSES), "feature_mode": feature_mode}
+        if feature_mode == FEATURE_MODE:                   # upright-column baseline: the empty board at those pixels
+            uv = spine_uv(projector, COLUMN)
+            self.arr["spine_uv"] = uv
+            self.arr["base_spine_lab"] = np.stack([_lab(_sample(med, uv + np.float32([dx, dy])))
+                                                   for dx, dy in _spine_shifts(COLUMN)]).astype(np.float32)
+            self.base["column"] = dict(COLUMN, features=list(COLUMN_FEATURES), floors=COL_GATE_FLOORS)
+        elif feature_mode != "flat":
+            raise ValueError(f"feature_mode {feature_mode!r}: use '{FEATURE_MODE}' or 'flat'")
+        empty = [(self.features(f, projector), self.last_column) for f in frames]
+        self.arr["empty_feats"] = np.stack([e[0] for e in empty])                             # (k, 64, F)
+        if feature_mode == FEATURE_MODE:
+            self.arr["empty_cols"] = np.stack([e[1] for e in empty])                          # (k, 64, 2)
         print(f"empty baseline: {len(frames)} frames, light L {np.mean(L_sq[LIGHT]):.1f} / dark L "
               f"{np.mean(L_sq[~LIGHT]):.1f}, projection {'refined: ' + str(projector.refine_source) if projector.h_valid() else 'FK'}",
               flush=True)
@@ -362,9 +479,10 @@ class SquareClassifier:
         empty-board baseline photometrically (photometric_match), else CalibrationMismatch (--force: warning only)."""
         y = labels_from_board(board or chess.Board())
         empty_hint = y == 0
-        Xs = []
+        Xs, Cs = [], []
         for f in frames:
             Xs.append(self.features(f, projector, empty_hint))
+            Cs.append(self.last_column)
             a, b = self.last_photometric_raw
             if not (GAIN_BOUNDS[0] <= a <= GAIN_BOUNDS[1]) or abs(b) > OFFSET_BOUND:
                 raise CalibrationMismatch(
@@ -382,6 +500,8 @@ class SquareClassifier:
                 print(f"WARNING (--force): {text}", flush=True)
         self.arr["start_feats"] = np.stack(Xs)
         self.arr["start_labels"] = y
+        if self.mode == FEATURE_MODE:
+            self.arr["start_cols"] = np.stack(Cs)
         self.fit()
         acc = np.mean([np.mean(self.predict_proba(X).argmax(1) == y) for X in Xs])
         loo = []
@@ -408,6 +528,11 @@ class SquareClassifier:
             thr = ", ".join(f"{k} <= {v:.3f}" for k, v in g.get("thresholds", {}).items())
             state = "ON " if g.get("enabled") else f"OFF ({g.get('disabled_reason') or 'disabled'})"
             print(f"  empty gate {tname:5s} {state}: {thr}", flush=True)
+            cg = gate.get("column", {}).get(tname)
+            if cg:
+                cthr = ", ".join(f"{k} <= {v:.3f}" for k, v in cg.get("thresholds", {}).items())
+                cstate = "ON " if cg.get("enabled") else f"OFF ({cg.get('disabled_reason') or 'disabled'})"
+                print(f"  column gate {tname:5s} {cstate}: {cthr}", flush=True)
             if abs(g.get("empty_dL_median", 0)) > DRIFT_WARN_L:
                 print(f"  WARNING: empty {tname} squares are {g['empty_dL_median']:+.1f} L* vs the empty-board frames: "
                       f"the light / clipping changed between the two captures (lower exposure or gain so light squares "
@@ -502,6 +627,51 @@ class SquareClassifier:
                            "pieces_under_gate": pieces, "disabled_reason": "; ".join(why) or None}
         return gate
 
+    def _fit_column_gate(self, Cs, y) -> dict:
+        """Column gate thresholds per square type: the largest (col_med, col_frac) of that type's training empties x
+        GATE_MARGIN, at least COL_GATE_FLOORS. All nominal empties count (an overlap square such as d6 has a covered
+        base but a clean column -- the case the gate exists for). Same safeguard as the base gate: DISABLED for a square
+        type if any start-position piece of that type would pass it in any training frame (pieces_under_gate)."""
+        Cs = np.stack(Cs)                                          # (k, 64, 2), NaN = no column reading
+        gate = {"features": list(COLUMN_FEATURES), "margin": GATE_MARGIN, "floors": dict(COL_GATE_FLOORS)}
+        for t, tname in ((True, "light"), (False, "dark")):
+            E = [Cs[:, (y == 0) & (LIGHT == t)].reshape(-1, len(COLUMN_FEATURES))]
+            if "empty_cols" in self.arr:
+                E.append(self.arr["empty_cols"][:, LIGHT == t].reshape(-1, len(COLUMN_FEATURES)))
+            E = np.concatenate(E)
+            E = E[np.isfinite(E).all(1)]
+            if len(E) == 0:
+                gate[tname] = {"enabled": False, "thresholds": {}, "pieces_under_gate": [],
+                               "disabled_reason": "no column readings on training empties of this square type"}
+                continue
+            thr = {f: max(float(E[:, j].max()) * GATE_MARGIN, COL_GATE_FLOORS[f]) for j, f in enumerate(COLUMN_FEATURES)}
+            occ = np.where((y != 0) & (LIGHT == t))[0]
+            under = np.ones((len(Cs), len(occ)), bool)
+            for j, f in enumerate(COLUMN_FEATURES):
+                under &= Cs[:, occ, j] <= thr[f]                  # NaN compares False: never "under"
+            pieces = sorted({SQUARES[i][0] for i in occ[under.any(0)]})
+            gate[tname] = {"enabled": not pieces, "thresholds": thr, "pieces_under_gate": pieces,
+                           "disabled_reason": (f"start-position pieces {pieces} would pass it (would be overwritten "
+                                               f"to empty)") if pieces else None}
+        return gate
+
+    def column_gate_mask(self, C) -> np.ndarray:
+        """Squares whose own upright column matches the empty board (see _fit_column_gate); none without a column
+        reading (flat baseline, projection moved, column out of frame)."""
+        gate = (self.base.get("empty_gate") or {}).get("column") or {}
+        out = np.zeros(64, bool)
+        if C is None:
+            return out
+        for t, tname in ((True, "light"), (False, "dark")):
+            g = gate.get(tname)
+            if not g or not g.get("enabled"):
+                continue
+            m = LIGHT == t
+            for j, f in enumerate(COLUMN_FEATURES):
+                m = m & (C[:, j] <= g["thresholds"][f])
+            out |= m
+        return out
+
     def gate_mask(self, X) -> np.ndarray:
         """Squares whose features match their empty baseline (see _fit_gate)."""
         gate = self.base.get("empty_gate") or {}
@@ -525,6 +695,10 @@ class SquareClassifier:
         # (edge_frac, d_grad) is EMPTY, whatever the naive-Bayes model says. Thresholds per square type (light / dark)
         # from that type's training empties (start-frame ranks 3-6 + the empty-board frames) x GATE_MARGIN.
         self.base["empty_gate"] = self._fit_gate(Xs, y, self.base["model"])
+        if self.mode == FEATURE_MODE and "start_cols" in self.arr:
+            # column gate (3D): a square whose own upright column is clean is EMPTY even if its base footprint is
+            # covered by a taller neighbour's body (Qd3 over d2)
+            self.base["empty_gate"]["column"] = self._fit_column_gate(list(self.arr["start_cols"]), y)
 
     @staticmethod
     def _loglik(model, X):
@@ -552,8 +726,11 @@ class SquareClassifier:
             raise SystemExit("classifier not trained: run --calibrate-start")
         self.check_compatible()
         X = self.features(frame, projector, empty_hint)
+        C = self.last_column
         p = self.predict_proba(X)
-        gated = self.gate_mask(X)
+        base_gated = self.gate_mask(X)
+        col_gated = self.column_gate_mask(C)
+        gated = base_gated | col_gated
         if gated.any():
             p = p.copy()
             p[gated] = [0.98, 0.01, 0.01]
@@ -563,9 +740,15 @@ class SquareClassifier:
         states = [CLASSES[k] for k in p.argmax(1)]
         conf = p.max(1)
         per = {SQUARES[i][0]: {"state": states[i], "p": np.round(p[i], 3).tolist(), "conf": round(float(conf[i]), 3),
-                               "outlier": bool(outlier[i]), "empty_gate": bool(gated[i])} for i in range(64)}
+                               "outlier": bool(outlier[i]), "empty_gate": bool(gated[i]),
+                               "column_gate": bool(col_gated[i])} for i in range(64)}
+        if C is not None:
+            for i in range(64):
+                per[SQUARES[i][0]].update(col_med=None if np.isnan(C[i, 0]) else round(float(C[i, 0]), 2),
+                                          col_frac=None if np.isnan(C[i, 1]) else round(float(C[i, 1]), 3))
         a, b = self.last_photometric_raw
         return {"probs": p, "states": states, "conf": conf, "outlier": outlier, "per_square": per,
+                "column": C, "column_gated": col_gated, "spine": self.last_spine, "feature_mode": self.mode,
                 "features": X, "patch_L": self.last_L, "gain": self.last_gain, "offset": self.last_offset,
                 "photometric_ok": bool(GAIN_BOUNDS[0] <= a <= GAIN_BOUNDS[1] and abs(b) <= OFFSET_BOUND),
                 "photometric_raw": [round(a, 3), round(b, 2)]}
@@ -701,7 +884,7 @@ def cmd_calibrate_empty(args):
     pf = preflight(med, proj)
     _report_preflight(pf, args.force, od)
     clf = SquareClassifier()
-    clf.calibrate_empty(frames, proj, locked, source=common.rel(od))
+    clf.calibrate_empty(frames, proj, locked, source=common.rel(od), feature_mode=args.feature_mode)
     clf.base.update(pose=args.pose, preflight=pf)
     clf.save(pose=args.pose)
     print(f"frames + overlay in {common.rel(od)}; next: --calibrate-start", flush=True)
@@ -760,7 +943,9 @@ def cmd_test(args):
         print(f"WARNING: camera brightness drifted from the baseline ({photometric_match(res['photometric_raw'])[1]}): "
               f"run --lock-camera; if it still fails, --calibrate-empty + --calibrate-start")
     gated = [n for n, d in res["per_square"].items() if d["empty_gate"]]
-    print(f"{len(gated)} squares matched their empty baseline (empty gate)")
+    colg = [n for n, d in res["per_square"].items() if d.get("column_gate")]
+    print(f"{len(gated)} squares matched their empty baseline (empty gate; {len(colg)} by their clean 3D column, "
+          f"feature_mode {res['feature_mode']})")
     od = cvn.out_dir("classify")
     cv2.imwrite(str(od / "frame.png"), frame)
     cv2.imwrite(str(od / "classified.jpg"), draw_states(frame, proj, res))
@@ -826,7 +1011,8 @@ def cmd_train_from(args):
     pf = preflight(med, proj)
     _report_preflight(pf, args.force)
     clf = SquareClassifier()
-    clf.calibrate_empty(empty, proj, meta.get("camera_controls"), source=common.rel(d))
+    clf.calibrate_empty(empty, proj, meta.get("camera_controls"), source=common.rel(d),
+                        feature_mode=args.feature_mode)
     clf.base.update(pose=pose, preflight=pf)
     if start:
         try:
@@ -856,6 +1042,9 @@ def main():
                                                               "poses.yaml:POSE")
     ap.add_argument("--force", action="store_true", help="save even if the pre-flight / camera-lock / photometric "
                                                           "checks fail")
+    ap.add_argument("--feature-mode", default=FEATURE_MODE, choices=[FEATURE_MODE, "flat"],
+                    help="--calibrate-empty / --train-from: '3d_column' (base footprint + upright column gate, "
+                         "default) or 'flat' (base footprint only, as before 2026-12-09)")
     args = ap.parse_args()
     if args.calibrate_empty:
         cmd_calibrate_empty(args)

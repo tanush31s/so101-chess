@@ -114,6 +114,35 @@ def vision_cfg() -> dict:
     return {**VISION_DEFAULTS, **(common.camera_cfg().get("vision") or {})}
 
 
+# piece geometry for the height-aware perspective model (game_state_tracker.ParallaxModel). Heights: measured on this
+# set, top of the piece above the sheet incl. the +3 mm ruler offset (2026-12-09). Radii (base, top) are ESTIMATES of
+# the silhouette (top = crown / head / mitre / battlements), override with board.yaml piece_radii_mm: {K: [12, 6], ...}
+PIECE_HEIGHTS_MM = {"K": 58.0, "Q": 56.0, "B": 46.0, "R": 36.0, "N": 33.0, "P": 29.0}
+PIECE_RADII_MM = {"K": (12.0, 6.0), "Q": (12.0, 7.0), "B": (11.0, 5.0), "R": (11.0, 8.0), "N": (11.0, 8.0),
+                  "P": (10.0, 6.0)}
+
+
+def piece_heights_mm(cfg: dict | None = None) -> dict:
+    """{K, Q, B, R, N, P: height mm}: PIECE_HEIGHTS_MM overridden by board.yaml piece_heights_mm."""
+    cfg = common.load_yaml("board.yaml") if cfg is None else cfg
+    out = dict(PIECE_HEIGHTS_MM)
+    for k, v in (cfg.get("piece_heights_mm") or {}).items():
+        if str(k).upper() not in out:
+            raise ValueError(f"board.yaml piece_heights_mm: unknown piece {k!r} (use K Q B R N P)")
+        out[str(k).upper()] = float(v)
+    return out
+
+
+def piece_geometry(cfg: dict | None = None) -> dict:
+    """{K, Q, B, R, N, P: (height_mm, base_radius_mm, top_radius_mm)} from board.yaml (heights / optional radii)."""
+    cfg = common.load_yaml("board.yaml") if cfg is None else cfg
+    h = piece_heights_mm(cfg)
+    radii = dict(PIECE_RADII_MM)
+    for k, v in (cfg.get("piece_radii_mm") or {}).items():
+        radii[str(k).upper()] = (float(v[0]), float(v[1]))
+    return {k: (h[k], *radii[k]) for k in h}
+
+
 def load_watch_pose() -> dict:
     return load_pose("watch_pose")
 

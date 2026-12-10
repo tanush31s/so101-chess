@@ -9,6 +9,20 @@ Pipeline per frame:
      consecutive clean probes spanning >= settle_s (camera.yaml vision:, default 0.8 s) is the board read normally, so
      a transitional frame can neither be accepted as a move nor trigger verify_manual / Tier 2. 'settling' and
      'settled' are logged once each; one 'settle_timeout' reminder if the board stays dirty for > settle_warn_s.
+  1c. drift registration (default; --no-register = off): the wrist camera creeps a few px during a game (~0.5 deg of
+     joint creep = 4-6 px; game_20261210_141147 drifted +0.8 -> +5.8 px), which misaligns the fixed projection: 3D
+     columns miss pawns, outliers pile up until a clear move reads 'occluded'. Before every read, the inner corners
+     whose 4 squares the tracked board leaves empty with nothing overhanging (free_corners) are measured with
+     cornerSubPix (board_projector.GridRegistration) against the corner pixels measured in the calibration's own
+     empty frames (zero reference: an unmoved camera reads (0, 0)): translation, or affine with >= 8 corners over
+     >= 3 files / ranks. An update needs >= 18 corners agreeing AND >= 60 % of the clear corners, and moves the
+     drift by <= 2.5 px per read (from (0, 0) at start-up); anything else keeps the previous drift (pieces pull
+     corners off: a false lock on 13 of 30 corners read dy -6.9 px). Only a deliberate arm move (rearm: Tier 2,
+     --allow-motion start, joints off the calibrated pose) allows a larger step. The frame is warped back onto the
+     calibration pixel grid, so projector, baselines and column pixels line up again. Events carry 'registration'
+     {dx, dy, model, n}; one 'registration_drift' note above 3 px, one 'registration_jump' note for a persistent
+     ignored jump, one 'registration_lost' event above 15 px (recalibrate). Start-up: joints 0.3-1.0 deg off the
+     calibrated pose keep the refined H when the first registration confirms it (>= 18 corners, rms <= 1 px); else FK.
   2. SquareClassifier -> p(empty / white / black) for all 64 squares.
   3. Likelihood over the LEGAL moves (replaces upstream board_reader.infer_move's exact match, which one misread square
      defeats): score(m) = sum_sq log p(obs_sq = expected_sq after m), plus a 'no move' candidate. Captures, en passant
@@ -34,6 +48,15 @@ Pipeline per frame:
      base-footprint delta vs the last accepted frame: the squares a candidate changes (occupant, colour, overhang) must
      have changed, the others not (soft, +-3 nats per square), so Qxd3 (d1, d2, d3 changed) beats Qd2 (d3 changed
      although Qd2 leaves it untouched).
+  5c. Take-backs and board mismatch: 'the last move was put back' (board.pop(), one ply) is scored as one more
+     candidate right after decide(), with the same likelihood (+ transition) as the legal moves. When it beats both
+     'no move' and the best legal move by >= 3 nats, leaves <= 2 squares unexplained and every square it changes reads
+     with p >= 0.5, the tracker pops the move ('takeback' event; Tier 1 is skipped -- a capture take-back restores a
+     piece of the side to move, which would otherwise look like an arrival). At most one ply per still period: a
+     take-back is not re-read by the reeval timer, so a second one needs new motion (or R). A 'no_change' read with
+     a confident (p >= 0.85) reading the tracked board does not allow (overhang included) becomes 'board_mismatch':
+     shown on the status line, logged once per (FEN, squares), never used as the delta reference. Before this, a
+     moved-back piece (2 squares <= max_disagree) passed silently as 'no change' (game_20261209_224348, 19. Qd2).
   6. Tier 2 (needs_verify, once per stable board state): without --allow-motion -> 'verify_manual' (check the
      disputed squares). With --allow-motion + typed MOVE: arm_motion.PoseMover watch_pose -> verify_pose (its own
      baseline / homography: square_classifier.py --pose verify_pose) -> watch_pose; per disputed square keep the
@@ -41,7 +64,11 @@ Pipeline per frame:
 
 CLI (the arm sits at the watch pose with torque on; joints are read once, read-only, unless --no-serial):
   python custom/vision/game_state_tracker.py [--fen FEN] [--promotion q] [--no-serial] [--engine-prior] [--allow-motion]
+                                             [--no-register] [--release-torque]
       keys: Q quit, U undo last move, P cycle promotion piece, R re-read the board now
+      --allow-motion (typed MOVE): first a smooth move from the present pose into watch_pose (arm_motion
+      move_to_watch); Tier-2 motion only if poses.yaml verify_pose is set. Torque: never released unless
+      --release-torque (then after an Enter prompt, clean exit only); every other exit leaves the arm HOLDING.
   python custom/vision/game_state_tracker.py --replay custom/vision/output/game_<ts>     (offline, saved frames)
 Outputs: custom/vision/output/game_<ts>/ events.jsonl, eval_NNN.jpg overlays, frame_NNN.png (+ frames.jsonl for replay)
 """
@@ -63,6 +90,8 @@ import common_vision as cvn  # noqa: E402
 from common_vision import common  # noqa: E402
 from square_classifier import (SquareClassifier, labels_from_board, draw_states, patch_delta, photometric_match,  # noqa: E402
                                CLASSES)
+from board_projector import (GridRegistration, corner_squares, inner_corners_fr,  # noqa: E402
+                             REGISTRATION, H_JOINT_TOL_DEG as _H_TOL_DEFAULT)
 
 DIRTY = ("occluded", "lighting_changed")    # reads that put the tracker into the settle gate
 _OWN_ENGINE = object()                        # tier1(): use the tracker's own engine prior
@@ -243,8 +272,9 @@ def decide(board: chess.Board, probs: np.ndarray, promotion: str = "q", margin: 
     ev = {"scores": {"none": 0.0, "top": top}, "disagree_none": dis_none}
     if s_none >= best_s:
         if len(dis_none) > max_disagree or n_out > max_disagree:
-            return dict(ev, type="occluded", message=f"{len(dis_none)} squares differ but no legal move explains them "
-                                                       f"(hand over the board, or pieces knocked?)")
+            return dict(ev, type="occluded", message=_occluded_msg(
+                f"{len(dis_none)} squares differ but no legal move explains them", n_out, max_disagree,
+                len(dis_none) > max_disagree))
         return dict(ev, type="no_change")
     weak = [chess.square_name(i) for i in changed if p[i, best_lab[i]] < min_conf]
     base = dict(ev, uci=best_mv.uci(), san=board.san(best_mv), changed_squares=[chess.square_name(i) for i in changed],
@@ -287,8 +317,9 @@ def _decide_px(board, probs, promotion, margin, min_conf, max_disagree, outlier,
     ev = {"scores": {"none": 0.0, "top": top}, "disagree_none": dis_none, "parallax": True}
     if s_none >= best_s:
         if len(dis_none) > max_disagree or n_out > max_disagree:
-            return dict(ev, type="occluded", message=f"{len(dis_none)} squares differ but no legal move explains them "
-                                                       f"(hand over the board, or pieces knocked?)")
+            return dict(ev, type="occluded", message=_occluded_msg(
+                f"{len(dis_none)} squares differ but no legal move explains them", n_out, max_disagree,
+                len(dis_none) > max_disagree))
         return dict(ev, type="no_change")
     mass = (p * best_W).sum(1)
     weak = [chess.square_name(i) for i in changed if mass[i] < min_conf]
@@ -371,6 +402,99 @@ def strong_arrivals(board: chess.Board, probs: np.ndarray, orientation: str = "b
         labs.append(labels_from_board(b))
     mover = 1 if board.turn == chess.WHITE else 2
     return _arrival_squares(none_lab, p.argmax(1), p.max(1), labs, mover, orientation, p_strong)
+
+
+# --------------------------------------------------------------------------- take-backs / board mismatch (pure)
+TAKEBACK = {"margin": 3.0, "max_suspect": 2, "min_p_changed": 0.5}
+
+
+def _board_W(board: chess.Board, parallax: ParallaxModel | None) -> np.ndarray:
+    """(64, 3) allowed readings of a board: the height-aware W with parallax, else the one-hot exact labels (so
+    _allowed_logp is the geometry-free per-square log-likelihood)."""
+    if parallax is not None:
+        return parallax.expected(board)
+    return np.eye(3)[labels_from_board(board)]
+
+
+def takeback_check(board: chess.Board, probs: np.ndarray, outlier=None, promotion: str = "q",
+                   parallax: ParallaxModel | None = None, delta=None, max_disagree: int = 4,
+                   c=TAKEBACK) -> dict | None:
+    """Was the last move put back on the board? Scores the position before it (one board.pop()) like a candidate move
+    -- likelihood under its allowed readings, plus the transition score when parallax and delta are given -- against
+    'no move' and the best legal move. -> a 'takeback' event, or None. Accepted only when it beats both by >= margin
+    nats, leaves <= max_suspect squares unexplained, and every square it changes reads with mass >= min_p_changed."""
+    if not board.move_stack:
+        return None
+    if outlier is not None and int(np.sum(outlier)) > max_disagree:
+        return None
+    p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
+    p = p / p.sum(1, keepdims=True)
+    obs = p.argmax(1)
+    prev = board.copy()
+    last = prev.pop()
+    W0, Wp = _board_W(board, parallax), _board_W(prev, parallax)
+    if parallax is not None:
+        Ws = [W for _, _, W in _candidates_px(board, parallax, promotion)]
+    else:
+        Ws = []
+        for mv in board.legal_moves:
+            if mv.promotion and mv.promotion != PROMO[promotion]:
+                continue
+            b = board.copy(stack=False)
+            b.push(mv)
+            Ws.append(np.eye(3)[labels_from_board(b)])
+    llr = _delta_llr(delta, W0, Ws + [Wp])[0] if (parallax is not None and delta is not None) else None
+
+    def score(W):
+        tr = _transition(W0, W, llr) if llr is not None else 0.0
+        return float(_allowed_logp(p, W).sum()) + tr, tr
+
+    s_none = float(_allowed_logp(p, W0).sum())
+    s_prev, tr_prev = score(Wp)
+    s_best = max((score(W)[0] for W in Ws), default=-np.inf)
+    dis_prev = [chess.square_name(i) for i in np.where(Wp[AR, obs] < 0.5)[0]]
+    changed = np.where(np.abs(Wp - W0).sum(1) > 0.25)[0]
+    mass = (p * Wp).sum(1)
+    ok = (s_prev - max(s_none, s_best) >= c["margin"] and len(dis_prev) <= c["max_suspect"]
+          and len(changed) > 0 and bool((mass[changed] >= c["min_p_changed"]).all()))
+    if not ok:
+        return None
+    san = prev.san(last)
+    return {"type": "takeback", "uci": last.uci(), "san": san,
+            "changed_squares": [chess.square_name(i) for i in changed], "disagree_prev": dis_prev,
+            "margin_vs_none": round(s_prev - s_none, 2),
+            "margin_vs_best": round(s_prev - s_best, 2) if np.isfinite(s_best) else None,
+            "transition": round(tr_prev, 2), "message": f"last move {san} taken back"}
+
+
+def _mismatch_squares(board: chess.Board, probs: np.ndarray, outlier=None, parallax: ParallaxModel | None = None,
+                      p_strong: float = TIER1["p_strong"], orientation: str = "black") -> list:
+    """Squares (names) read with p >= p_strong as something the tracked board does not allow. Overhang readings are
+    allowed: with parallax the height-aware W (d1 W under a d2 queen is fine), without it the one-rank rule (an empty
+    square reading the colour of the piece on its front_square, e.g. g1 W under the g2 pawn). Outliers are ignored."""
+    p = np.clip(np.asarray(probs, float), 1e-4, 1.0)
+    p = p / p.sum(1, keepdims=True)
+    obs, conf = p.argmax(1), p.max(1)
+    W = _board_W(board, parallax)
+    bad = (W[AR, obs] < 0.5) & (conf >= p_strong)
+    if outlier is not None:
+        bad &= ~np.asarray(outlier, bool)
+    if parallax is None:
+        for sq in np.where(bad)[0]:
+            f = front_square(int(sq), orientation)
+            pc = board.piece_at(f) if f is not None else None
+            if board.piece_at(int(sq)) is None and pc is not None and obs[sq] == (1 if pc.color == chess.WHITE else 2):
+                bad[sq] = False
+    return [chess.square_name(i) for i in np.where(bad)[0]]
+
+
+def _occluded_msg(what: str, n_out: int, max_out: int, what_triggered: bool) -> str:
+    """'occluded' message naming the actual trigger: too many unexplained squares, or too many outlier squares (read
+    like nothing the classifier was trained on: a hand, a knocked piece, a camera that moved)."""
+    parts = [what] if what_triggered else []
+    if n_out > max_out:
+        parts.append(f"{n_out} squares read like nothing trained (outliers, max {max_out})")
+    return "; ".join(parts or [what]) + ": hand over the board / pieces knocked?"
 
 
 def _softmax(x):
@@ -515,8 +639,9 @@ def _recover_px(board, probs, outlier, promotion, engine, min_conf, max_outliers
     if arrivals:
         ev.update(arrivals=[chess.square_name(a) for a in arrivals], excluded=excluded)
     if len(suspects) > c["max_suspect"] or n_out > max_outliers:
-        return dict(ev, type="occluded", message=f"{len(suspects)} squares no legal move explains "
-                                                 f"(> {c['max_suspect']}): hand over the board / pieces knocked?")
+        return dict(ev, type="occluded", message=_occluded_msg(
+            f"{len(suspects)} squares no legal move explains (max {c['max_suspect']})", n_out, max_outliers,
+            len(suspects) > c["max_suspect"]))
     changed = np.where(labs[b] != none_lab)[0]
     mass = (p * Ws[b]).sum(1)
     weak = [chess.square_name(i) for i in changed if mass[i] < c["min_p_changed"]]
@@ -653,8 +778,9 @@ def recover(board: chess.Board, probs: np.ndarray, outlier=None, promotion: str 
         ev.update(arrivals=[chess.square_name(a) for a in arrivals], excluded=excluded,
                   overhang_squares=[chess.square_name(v) for v in overhang.get(b, [])], **delta_info)
     if len(suspects) > c["max_suspect"] or n_out > max_outliers:
-        return dict(ev, type="occluded", message=f"{len(suspects)} squares no legal move explains "
-                                                 f"(> {c['max_suspect']}): hand over the board / pieces knocked?")
+        return dict(ev, type="occluded", message=_occluded_msg(
+            f"{len(suspects)} squares no legal move explains (max {c['max_suspect']})", n_out, max_outliers,
+            len(suspects) > c["max_suspect"]))
     changed = np.where(labs[b] != none_lab)[0]
     weak = [chess.square_name(i) for i in changed
             if p[i, labs[b][i]] < c["min_p_changed"] and int(i) not in overhang.get(b, [])]
@@ -721,6 +847,77 @@ class SecondView:
 
 
 # --------------------------------------------------------------------------- tracker
+def free_corners(board: chess.Board, model: ParallaxModel | None = None, orientation: str = "black",
+                 margin: float = 0.25) -> np.ndarray:
+    """Indices (into board_projector.inner_corners_fr) of the inner corners no piece hides: clean X-junctions of the
+    printed grid that GridRegistration can measure. With the height-aware model: the corner point lies >= margin
+    squares outside every piece's camera shadow (ParallaxModel.shadow: base + head projected onto the sheet), so a
+    corner next to a short piece still counts while one under a tall piece's head does not. Without a model: all 4
+    squares empty and none of them overhung by the one-rank rule (front_square)."""
+    if model is not None:
+        polys = [model.shadow(sq, pc.symbol()).astype(np.float32).reshape(-1, 1, 2)
+                 for sq, pc in board.piece_map().items()]
+        out = []
+        for k, (f, r) in enumerate(inner_corners_fr()):
+            pt = (float(f), float(r))
+            if all(cv2.pointPolygonTest(P, pt, True) < -margin for P in polys):
+                out.append(k)
+        return np.array(out, int)
+    occ = labels_from_board(board) != 0
+    clear = ~occ
+    for sq in range(64):
+        f = front_square(sq, orientation)
+        if f is not None and occ[f]:
+            clear[sq] = False
+    return np.array([k for k in range(49) if all(clear[q] for q in corner_squares(k))], int)
+
+
+H_REGISTER_TOL_DEG = 1.0     # refined H kept up to this joint deviation from H_q6 when registration confirms it
+H_REGISTER_MIN_N, H_REGISTER_MAX_RMS = REGISTRATION["min_inliers"], 1.0
+
+
+def revalidate_h(proj, frame, board: chess.Board, tol_deg: float = H_REGISTER_TOL_DEG) -> tuple:
+    """Start-up check of a refined H whose joints moved since calibration (> 0.3 deg drops it to FK). Within tol_deg,
+    keep H when the first-frame registration on the clear corners of `board` succeeds with >= 8 corners and rms <= 1 px
+    (the creep is then a pixel drift GridRegistration absorbs). -> (kept, info); proj is left using H or FK."""
+    if getattr(proj, "H", None) is None or getattr(proj, "invalid_reason", None) or not hasattr(proj, "h_joint_dev"):
+        return False, {"reason": "no refined homography"}
+    dev = proj.h_joint_dev()
+    info = {"joint_dev_deg": round(dev, 3)}
+    if proj.h_valid():
+        return True, info
+    if dev > tol_deg:
+        return False, dict(info, reason=f"joints {dev:.2f} deg from the calibrated pose (> {tol_deg})")
+    proj.set_h_tol(tol_deg)
+    try:
+        _, r = register_frame(proj, frame, board, moved=True)    # the joints moved: the image may be > max_step_px off
+    except Exception as e:
+        r = {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+    info.update(registration=r)
+    if r.get("ok") and r.get("n", 0) >= H_REGISTER_MIN_N and (r.get("rms") or 9.0) <= H_REGISTER_MAX_RMS:
+        return True, info
+    proj.set_h_tol(_H_TOL_DEFAULT)
+    return False, dict(info, reason=f"registration did not confirm the refined grid ({r.get('reason') or 'n ' + str(r.get('n')) + ', rms ' + str(r.get('rms'))})")
+
+
+def register_frame(proj, frame, board: chess.Board, model=None, ref=None, moved: bool = False) -> tuple:
+    """One-shot drift registration of a single frame: a fresh GridRegistration starting at (0, 0) = the calibration
+    frames (ref: their measured corners; default proj.registration_ref, else the projection), so it applies at most
+    max_step_px unless moved=True (the arm is known to have moved: joints off the calibrated pose). Weak consensus or
+    a larger step leaves the frame unwarped (info ok False, reason). -> (stabilised frame, info)"""
+    reg = GridRegistration(proj, ref=ref)
+    if moved:
+        reg.rearm()
+    if model is None:
+        try:
+            model = ParallaxModel.from_projector(proj)
+        except Exception:
+            model = None
+    g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    info = reg.estimate(g, free_corners(board, model, str(getattr(proj, "orientation", "black"))))
+    return reg.stabilise(frame), info
+
+
 class GameStateTracker:
     def __init__(self, classifier: SquareClassifier, projector, fen: str | None = None, promotion: str = "q",
                  log_dir: Path | None = None, stable_s: float = 1.0, motion_thr: float = 2.5, reeval_s: float = 3.0,
@@ -728,7 +925,8 @@ class GameStateTracker:
                  engine=None, second_view: SecondView | None = None, return_tol_deg: float = 1.0,
                  settle_s: float = cvn.VISION_DEFAULTS["settle_s"],
                  settle_frames: int = cvn.VISION_DEFAULTS["settle_frames"],
-                 settle_warn_s: float = cvn.VISION_DEFAULTS["settle_warn_s"], parallax="auto"):
+                 settle_warn_s: float = cvn.VISION_DEFAULTS["settle_warn_s"], parallax="auto",
+                 register: bool = True):
         self.clf, self.proj = classifier, projector
         if isinstance(parallax, str) and parallax == "auto":    # height-aware model from the projector's geometry
             try:
@@ -737,6 +935,27 @@ class GameStateTracker:
                 print(f"NOTE: no height-aware parallax model ({type(e).__name__}: {e}): one-rank overhang rules", flush=True)
                 parallax = None
         self.parallax: ParallaxModel | None = parallax
+        self.reg: GridRegistration | None = None      # live camera-drift compensation (board_projector.GridRegistration)
+        self._reg_model = None                          # corner-selection geometry when parallax is off
+        self._reg_warned = False
+        self._reg_lost_logged = False
+        self._reg_jump_logged = False
+        self._reg_ref = None                            # drift zero point: corner pixels of the calibration frames
+        if register:
+            try:
+                rf = getattr(classifier, "registration_ref", None)
+                self._reg_ref = rf(projector.size) if callable(rf) else None
+            except Exception as e:
+                print(f"NOTE: no calibration drift reference ({type(e).__name__}: {e}): projected corners", flush=True)
+            try:
+                self.reg = GridRegistration(projector, ref=self._reg_ref)
+            except Exception as e:                                  # e.g. a projector stub without pixels
+                print(f"NOTE: no drift registration ({type(e).__name__}: {e})", flush=True)
+            if self.reg is not None:
+                try:
+                    self._reg_model = parallax if parallax is not None else ParallaxModel.from_projector(projector)
+                except Exception:                                   # one-rank overhang rule picks the corners
+                    self._reg_model = None
         self.engine, self.second_view, self.return_tol_deg = engine, second_view, return_tol_deg
         self.tier2_done = False             # at most one Tier-2 trip per stable board state (reset by human motion)
         self.board = chess.Board(fen) if fen else chess.Board()
@@ -756,6 +975,7 @@ class GameStateTracker:
         self.n_eval = 0
         self.ref_L, self.ref_fen = None, None   # patch_L of the last frame ACCEPTED as self.board (patch_delta reference)
         self.ref_mask = None                    # its outlier squares (parallax mode): no delta evidence there
+        self._mismatch_key = None               # last logged board_mismatch (FEN, squares)
         self._proj_epoch = 0                    # bumped when the projection changes (references become invalid)
         self.settle_s, self.settle_frames, self.settle_warn_s = float(settle_s), int(settle_frames), float(settle_warn_s)
         self.settling = False                   # after 'occluded' / 'lighting_changed': wait for a clean window
@@ -768,7 +988,8 @@ class GameStateTracker:
         if log_dir:
             log_dir.mkdir(parents=True, exist_ok=True)
             self._log("start", fen=self.board.fen(), projection=projector.refine_source if projector.h_valid() else "FK",
-                      parallax=self.parallax.describe() if self.parallax is not None else None)
+                      parallax=self.parallax.describe() if self.parallax is not None else None,
+                      registration=self.reg is not None)
 
     # ------------------------------------------------------------------ logging
     def _log(self, kind, **data):
@@ -827,26 +1048,88 @@ class GameStateTracker:
                 return None
             return self._settle_probe(frame, t)
         due = self.need_eval or (self.last_eval_t is not None and t - self.last_eval_t >= self.reeval_s
-                                 and self.last_event is not None and self.last_event["type"] not in ("move", "no_change"))
+                                 and self.last_event is not None
+                                 and self.last_event["type"] not in ("move", "no_change", "takeback"))
         if still < self.stable_s or not due:
             if self.need_eval:
                 self.status = f"still {still:.1f}/{self.stable_s:.1f} s"
             return None
         return self.evaluate(frame, t)
 
+    def register(self, frame, board: chess.Board | None = None):
+        """Measure the camera drift on the clear inner corners of `board` (default: the tracked board) and return the
+        frame warped back onto the calibration pixel grid (the frame itself without registration). -> (frame, info)"""
+        if self.reg is None:
+            return frame, None
+        b = self.board if board is None else board
+        g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+        info = self.reg.estimate(g, free_corners(b, self._reg_model, self.orientation))
+        return self.reg.stabilise(frame), info
+
+    def _registration_events(self, info):
+        """One warning above warn_px, one 'registration_lost' event above max_px, one 'registration_jump' note when
+        the same > max_step_px jump is seen on jump_report_n consecutive reads (never applied; logged once until an
+        update is accepted again)."""
+        if info is None:
+            return
+        if info.get("ok"):
+            self._reg_jump_logged = False
+        elif info.get("jump_persistent") and not self._reg_jump_logged:
+            self._reg_jump_logged = True
+            msg = (f"the board image is {info.get('jump_px')} px from the tracked drift on {info.get('jump_reads')} "
+                   f"reads in a row ({info.get('n')} of {info.get('n_clear')} corners agree): NOT applied (at most "
+                   f"{self.reg.cfg['max_step_px']:g} px per read). If the arm or the board was bumped: re-run "
+                   f"--calibrate-empty + --calibrate-start, then restart the tracker")
+            print(f"WARNING: {msg}", flush=True)
+            self._log("registration_jump", message=msg, candidate=info.get("candidate"), dx=info.get("dx"),
+                      dy=info.get("dy"), n=info.get("n"), n_clear=info.get("n_clear"))
+        shift = float(np.hypot(*self.reg.shift_px()))
+        if info.get("lost") and not self._reg_lost_logged:
+            self._reg_lost_logged = True
+            msg = (f"camera drift beyond {self.reg.cfg['max_px']:.0f} px ({info.get('reason')}): keeping the last good "
+                   f"estimate; re-run square_classifier.py --calibrate-empty at the watch pose")
+            print(f"WARNING: {msg}", flush=True)
+            self._log("registration_lost", message=msg, **{k: info.get(k) for k in ("dx", "dy", "n", "model")})
+        if info.get("ok") and shift > self.reg.cfg["warn_px"] and not self._reg_warned:
+            self._reg_warned = True
+            msg = (f"camera crept {shift:.1f} px since calibration (arm creep): compensating "
+                   f"(dx {info['dx']:+.1f}, dy {info['dy']:+.1f}, {info['model']} on {info['n']} corners)")
+            print(f"NOTE: {msg}", flush=True)
+            self._log("registration_drift", message=msg, dx=info["dx"], dy=info["dy"], n=info["n"], model=info["model"])
+
     def _read(self, frame, engine=_OWN_ENGINE):
-        """classify + decide + Tier 1 -- no Tier 2, no FEN change, no logging. -> (res, delta, event, empty_hint)"""
+        """register + classify + decide + Tier 1 -- no Tier 2, no FEN change, no logging.
+        -> (res, delta, event, empty_hint)"""
         empty_hint = labels_from_board(self.board) == 0
+        frame, reg = self.register(frame)
         res = self.clf.classify(frame, self.proj, empty_hint=empty_hint)
+        if reg is not None:
+            res["registration"] = self.reg.summary()
         delta = self.patch_delta(res)
         if res.get("photometric_ok", True):
             ev = decide(self.board, res["probs"], self.promotion, self.margin, self.min_conf, self.max_disagree,
                         res["outlier"], parallax=self.parallax, delta=delta)
+            tb = None if ev["type"] in DIRTY else takeback_check(
+                self.board, res["probs"], res["outlier"], self.promotion, self.parallax, delta, self.max_disagree)
+            if tb is not None:          # the last move was put back: no Tier 1 (a restored capture looks like an arrival)
+                return res, delta, tb, empty_hint
             n_low = int((np.asarray(res["probs"]).max(1) < self.min_conf).sum())
             if ev["type"] in ("ambiguous", "unexplained", "occluded") or (ev["type"] == "no_change" and (
                     1 <= n_low <= 2 or strong_arrivals(self.board, res["probs"], self.orientation,
                                                        parallax=self.parallax, delta=delta))):
                 ev = self.tier1(res, delta, engine=engine)
+            if ev["type"] == "no_change":
+                mis = _mismatch_squares(self.board, res["probs"], res["outlier"], self.parallax,
+                                        orientation=self.orientation)
+                if mis:
+                    obs = np.asarray(res["probs"]).argmax(1)
+                    gone = [n for n in mis if self.board.piece_at(chess.parse_square(n)) is not None
+                            and obs[chess.parse_square(n)] == 0]
+                    hint = (f" ({', '.join(gone)}: a piece pushed off its square reads as empty -- re-centre it)"
+                            if gone else "")
+                    ev = dict(ev, type="board_mismatch", squares=mis,
+                              message=f"board differs from the tracked position at {', '.join(mis)}: no legal move or "
+                                      f"take-back explains it{hint}")
         else:   # lighting / exposure no longer matches the baseline: never infer a move from such a frame
             ev = {"type": "lighting_changed", "message": f"L*_now = {res['photometric_raw'][0]:.2f} x baseline "
                   f"{res['photometric_raw'][1]:+.1f}: restore the light or recalibrate"}
@@ -856,6 +1139,7 @@ class GameStateTracker:
         """One settle-gate probe (see the module docstring, step 1b). Returns None, a single 'settle_timeout' reminder,
         or -- once the clean window is complete -- the normal evaluate() event."""
         res, _, ev, _ = self._read(frame, engine=None)     # cheap: no engine prior, no Tier 2, nothing logged
+        self._registration_events(self.reg.last if self.reg is not None else None)
         self.last_result = res                             # overlay shows the live reading
         if ev["type"] in DIRTY:
             self.settle_t0, self.settle_n = None, 0
@@ -896,30 +1180,43 @@ class GameStateTracker:
         self.need_eval = False
         epoch = self._proj_epoch
         res, delta, ev, empty_hint = self._read(frame)
+        self._registration_events(self.reg.last if self.reg is not None else None)
         if ev["type"] == "needs_verify":
             ev = self.tier2(ev, res, empty_hint, delta)
         fen_before = self.board.fen()
         if ev["type"] == "move":
             self.board.push(chess.Move.from_uci(ev["uci"]))
+        elif ev["type"] == "takeback":
+            self.board.pop()
         accepted, mask = self._reference_ok(ev, res)
         if accepted and res.get("patch_L") is not None and self._proj_epoch == epoch:
             self.ref_L, self.ref_fen = np.array(res["patch_L"], np.float32), self.board.fen()
             self.ref_mask = mask
         ev.update(fen_before=fen_before, fen=self.board.fen(), gain=round(res["gain"], 3), ply=len(self.board.move_stack))
+        if res.get("registration") is not None:
+            ev["registration"] = res["registration"]
         self.last_result, self.last_event = res, ev
         self.n_eval += 1
         tag = f" [{ev['recovered']}]" if ev.get("recovered") else ""
         self.status = {"move": f"MOVE {ev.get('san')}{tag}", "no_change": f"no change{tag}",
+                       "takeback": f"TAKEBACK {ev.get('san')} (undone)",
+                       "board_mismatch": f"BOARD MISMATCH at {' '.join(ev.get('squares') or [])} (no move / take-back "
+                                         f"explains it)",
                        }.get(ev["type"], f"{ev['type'].upper()}: {ev.get('message', '')}")
+        quiet = ev["type"] == "no_change"
+        if ev["type"] == "board_mismatch":             # log once per (FEN, squares); the status line always shows it
+            key = (self.board.fen(), tuple(ev.get("squares") or ()))
+            quiet = key == self._mismatch_key
+            self._mismatch_key = key
         if self.log_dir:
             k = self.n_eval
             if self.save_frames:
                 cv2.imwrite(str(self.log_dir / f"frame_{k:03d}.png"), frame)
                 with open(self.log_dir / "frames.jsonl", "a") as f:
                     f.write(json.dumps({"file": f"frame_{k:03d}.png", "t": self.last_eval_t}) + "\n")
-            if ev["type"] != "no_change":
+            if not quiet:
                 cv2.imwrite(str(self.log_dir / f"eval_{k:03d}.jpg"), self.overlay(frame))
-        if ev["type"] != "no_change":
+        if not quiet:
             self._log(ev["type"], **{k: v for k, v in ev.items() if k != "type"})
         if ev["type"] in DIRTY:
             if not self.settling:
@@ -941,9 +1238,9 @@ class GameStateTracker:
         out = np.asarray(res.get("outlier") if res.get("outlier") is not None else np.zeros(64, bool), bool)
         n = int(out.sum())
         mask = out.copy() if (self.parallax is not None and n) else None
-        if ev["type"] == "move":
+        if ev["type"] in ("move", "takeback"):
             return True, mask
-        if ev["type"] != "no_change" or ev.get("recovered"):
+        if ev["type"] != "no_change" or ev.get("recovered"):      # board_mismatch is never a reference
             return False, None
         if n == 0:
             return True, None
@@ -979,12 +1276,17 @@ class GameStateTracker:
             return dict(ev1, type="unresolved", message=f"verify motion refused or failed: {type(e).__name__}: {e}")
         finally:
             self.prev, self.still_since = None, None       # the camera moved: restart the motion baseline
+            if self.reg is not None:
+                self.reg.rearm()                           # it may come back a few px off: a larger step next read
         info = {k: look.get(k) for k in ("verify_err_deg", "return_err_deg")}
         if look.get("return_err_deg") is not None and look["return_err_deg"] > self.return_tol_deg:
             self.proj.invalidate(f"returned {look['return_err_deg']:.2f} deg from watch_pose "
                                  f"(> return_tol_deg {self.return_tol_deg})")
             self._proj_epoch += 1                                  # watch patches no longer line up with ref_L
             self.ref_L, self.ref_fen = None, None
+            if self.reg is not None:          # the calibration frames stay the reference; FK samples them from now on
+                self.reg = GridRegistration(self.proj, ref=self._reg_ref)
+                self.reg.rearm()
         if look.get("result") is None:
             return dict(ev1, type="unresolved", tier2=info, message=look.get("skipped") or "no verify reading")
         r2 = look["result"]
@@ -1007,6 +1309,14 @@ class GameStateTracker:
 
     def expect(self, move: chess.Move, frame) -> dict:
         """Verify an EXPECTED move (e.g. the robot's) without changing the FEN."""
+        b_after = self.board.copy(stack=False)
+        b_after.push(move)
+        if self.reg is not None:      # corners clear both before and after the move
+            free = (set(free_corners(self.board, self._reg_model, self.orientation).tolist())
+                    & set(free_corners(b_after, self._reg_model, self.orientation).tolist()))
+            g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+            self.reg.estimate(g, sorted(free))
+            frame = self.reg.stabilise(frame)
         res = self.clf.classify(frame, self.proj, empty_hint=labels_from_board(self.board) == 0)
         p = np.clip(res["probs"], 1e-4, 1)
         logp = np.log(p)
@@ -1048,12 +1358,35 @@ class GameStateTracker:
 # --------------------------------------------------------------------------- CLI
 def _confirm_motion(poses: dict, mcfg: dict) -> bool:
     import os
-    print("\n*** --allow-motion: Tier-2 verification will MOVE the follower arm ***")
+    print("\n*** --allow-motion: this session will MOVE the follower arm ***")
     print(f"  port         {os.environ.get('SO101_FOLLOWER_PORT')}  (this process owns it for the whole session)")
     for k in ("watch_pose", "verify_pose"):
-        print(f"  {k:12s} {np.round(poses[k], 2).tolist()}")
-    print(f"  max speed {mcfg['max_speed_dps']} deg/s, settle {mcfg['settle_s']} s, only watch <-> verify moves")
+        print(f"  {k:12s} {'not set' if poses.get(k) is None else np.round(poses[k], 2).tolist()}")
+    print(f"  1. now: smooth move from the present pose into watch_pose (move_to_watch, droop "
+          f"{mcfg.get('watch_droop_deg') or 'none'})")
+    print(f"  2. Tier 2: " + ("watch <-> verify moves" if poses.get("verify_pose") is not None else
+                              "verify_pose not set -> no Tier-2 motion (verify_manual)"))
+    print(f"  max speed {mcfg['max_speed_dps']} deg/s, settle {mcfg['settle_s']} s; torque HELD on exit "
+          f"(--release-torque to release)")
     return input("Clear the workspace and type MOVE to allow motion (anything else = no motion): ").strip() == "MOVE"
+
+
+def close_mover(mover, clean: bool, release_torque: bool = False, prompt=input):
+    """End of a --allow-motion session. Default: HOLD (back to watch_pose if a clean exit found the arm at verify_pose;
+    torque stays on, port released). release_torque=True (--release-torque, clean exit only): Enter prompt, then
+    torque off. -> 'held' / 'released'"""
+    if mover is None:
+        return None
+    if clean and mover.at == "verify_pose":
+        mover.move_to("watch_pose", start="verify_pose")
+    if clean and release_torque:
+        prompt("--release-torque: support the arm, then press Enter to disable torque ")
+        mover.close(release_torque=True)
+        print("torque disabled", flush=True)
+        return "released"
+    mover.close(release_torque=False)
+    print(f"{'' if clean else 'interrupted: '}arm left HOLDING its present pose (torque on); port released", flush=True)
+    return "held"
 
 
 def run_live(args):
@@ -1061,28 +1394,47 @@ def run_live(args):
     if not clf.trained:
         raise SystemExit("classifier not trained: run square_classifier.py --calibrate-start")
     size = tuple(clf.base["size"])
-    mover, second, engine, clean = None, None, None, False
+    mover, second, engine, clean, clf_v, watch_err = None, None, None, False, None, None
     if args.allow_motion:
         mcfg = cvn.motion_cfg()
-        poses = {k: np.asarray(cvn.load_pose(k)["joints"], float) for k in ("watch_pose", "verify_pose")}
-        clf_v = SquareClassifier.load(pose="verify_pose")
-        if not clf_v.trained:
-            raise SystemExit("verify_pose classifier not trained: square_classifier.py --calibrate-start --pose verify_pose")
+        poses = {}
+        for k in ("watch_pose", "verify_pose"):
+            e = cvn.load_pose(k, required=k == "watch_pose")
+            poses[k] = None if e is None else np.asarray(e["joints"], float)
+        if poses["verify_pose"] is not None:
+            clf_v = SquareClassifier.load(pose="verify_pose")
+            if not clf_v.trained:
+                raise SystemExit("verify_pose classifier not trained: square_classifier.py --calibrate-start "
+                                 "--pose verify_pose")
         if not _confirm_motion(poses, mcfg):
             raise SystemExit("motion NOT confirmed: re-run without --allow-motion (Tier 2 = verify_manual)")
         import arm_motion                                  # imported ONLY after the typed confirmation
         mover = arm_motion.PoseMover.connect(poses, mcfg)
-        q6, qsrc = mover.bus.read(), "follower (owned bus)"
+        try:
+            watch_err = mover.move_to_watch("watch_pose")
+            print(f"at watch_pose: settle error {watch_err:.2f} deg", flush=True)
+        except BaseException:
+            close_mover(mover, clean=False)
+            raise
+        q6, qsrc = mover.bus.read(), "follower (owned bus, after move_to_watch)"
     else:
         q6, qsrc = cvn.get_joints(args.no_serial)
     proj = clf.projector(q6=q6, size=size)
-    if clf.base["projector"].get("H") is not None and not proj.h_valid():
-        print("WARNING: arm is not at the calibrated pose: FK projection; re-run --calibrate-empty for best results")
     if args.engine_prior:
         engine = StockfishPrior()
     od = cvn.out_dir("game")
     cap, cam = cvn.open_vision_camera(size, clf.base.get("camera_controls") or None)
-    if mover is not None:
+    first, _ = cvn.average_frames(cap, 3)                # start-up checks: projection + photometric match
+    board0 = chess.Board(args.fen) if args.fen else chess.Board()
+    h_kept, h_info = (revalidate_h(proj, first, board0) if not args.no_register
+                      else (proj.h_valid(), {"joint_dev_deg": round(proj.h_joint_dev(), 3)}))
+    if clf.base["projector"].get("H") is not None and not proj.h_valid():
+        print(f"WARNING: arm is {h_info.get('joint_dev_deg', 0):.2f} deg from the calibrated pose "
+              f"({h_info.get('reason', '')}): FK projection; re-run --calibrate-empty for best results", flush=True)
+    elif h_info.get("joint_dev_deg", 0) > _H_TOL_DEFAULT:
+        print(f"projection: {proj.refine_source} kept (registered; joints off by {h_info['joint_dev_deg']:.2f} deg)",
+              flush=True)
+    if mover is not None and poses["verify_pose"] is not None:
         proj_v = clf_v.projector(q6=poses["verify_pose"], size=size)
         second = SecondView(mover, lambda f, hint: clf_v.classify(f, proj_v, empty_hint=hint),
                             lambda: cvn.average_frames(cap, 5)[0], tol_deg=float(mcfg["tol_deg"]))
@@ -1090,10 +1442,21 @@ def run_live(args):
     tr = GameStateTracker(clf, proj, fen=args.fen, promotion=args.promotion, log_dir=od, engine=engine,
                           second_view=second, return_tol_deg=float(cvn.motion_cfg()["return_tol_deg"]),
                           settle_s=float(vcfg["settle_s"]), settle_frames=int(vcfg["settle_frames"]),
-                          settle_warn_s=float(vcfg["settle_warn_s"]), parallax=None if args.no_parallax else "auto")
+                          settle_warn_s=float(vcfg["settle_warn_s"]), parallax=None if args.no_parallax else "auto",
+                          register=not args.no_register)
     tr._log("camera", **cvn.camera_controls_to_store(cam))
-    first, _ = cvn.average_frames(cap, 3)                # start-up check: does the camera still match the baseline?
-    r0 = clf.classify(first, proj, empty_hint=labels_from_board(tr.board) == 0)
+    tr._log("projection_check", kept_refined=bool(h_kept), watch_settle_err_deg=watch_err,
+            **{k: v for k, v in h_info.items() if k != "registration"},
+            registration=h_info.get("registration"))
+    if tr.reg is not None and (mover is not None or h_info.get("joint_dev_deg", 0) > _H_TOL_DEFAULT):
+        tr.reg.rearm()       # the arm moved on purpose / is off the calibrated pose: the first read may step further
+    f0, reg0 = tr.register(first)
+    if reg0 is not None:
+        print(f"camera drift since calibration: dx {reg0['dx']:+.2f} px, dy {reg0['dy']:+.2f} px "
+              f"({reg0.get('model') or 'none'} on {reg0.get('n', 0)} of {reg0.get('n_clear', 0)} clear corners; "
+              f"reference: {'calibration corners' if tr.reg.ref_source == 'calibration' else 'PROJECTED corners'}"
+              f"{'' if reg0['ok'] else '; NOT applied: ' + str(reg0.get('reason'))})", flush=True)
+    r0 = clf.classify(f0, proj, empty_hint=labels_from_board(tr.board) == 0)
     ok0, msg0 = photometric_match(r0["photometric_raw"])
     tr._log("camera_check", photometric_raw=r0["photometric_raw"], ok=ok0)
     if not ok0:
@@ -1105,7 +1468,8 @@ def run_live(args):
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     cv2.resizeWindow(win, 1280, 720)
     print(f"joints ({qsrc}); Tier 2: {'MOTION (watch <-> verify)' if second else 'verify_manual'}; engine prior: "
-          f"{'on' if engine else 'off'}; logging to {common.rel(od)}\n{tr.board}", flush=True)
+          f"{'on' if engine else 'off'}; drift registration: {'on' if tr.reg is not None else 'off'}; "
+          f"logging to {common.rel(od)}\n{tr.board}", flush=True)
     order = "qrbn"
     last_line, was_settling = None, False
     try:
@@ -1118,10 +1482,10 @@ def run_live(args):
                 extra = f" disputed {ev['disputed_squares']}" if ev.get("disputed_squares") else ""
                 line = (f"[{ev['type']}{'/' + ev['recovered'] if ev.get('recovered') else ''}] {ev.get('san', '')} "
                         f"{ev.get('message', '')}{extra}  fen {ev['fen']}")
-                if line != last_line or ev["type"] == "move":     # no console spam from identical re-reads
+                if line != last_line or ev["type"] in ("move", "takeback"):   # no spam from identical re-reads
                     print(line, flush=True)
                 last_line = line
-                if ev["type"] == "move":
+                if ev["type"] in ("move", "takeback"):
                     print(tr.board, flush=True)
             if tr.settling and not was_settling:
                 print(f"[settling] {tr.settle_reason}: waiting for >= {tr.settle_s:.1f} s of clean frames "
@@ -1145,15 +1509,11 @@ def run_live(args):
         cv2.destroyAllWindows()
         if engine is not None:
             engine.close()
-        if mover is not None:
-            if clean:
-                if mover.at != "watch_pose":
-                    mover.move_to("watch_pose", start="verify_pose")
-                input("support the arm, press Enter to release torque ")
-                mover.close(release_torque=True)
-            else:
-                print("interrupted: arm left HOLDING its present pose (torque on); port released", flush=True)
-                mover.close(release_torque=False)
+        close_mover(mover, clean, release_torque=args.release_torque)
+        if mover is None and args.release_torque and not args.no_serial:
+            input("--release-torque: support the arm, then press Enter to disable follower torque ")
+            cvn.release_follower_torque()
+            print("follower torque disabled", flush=True)
         print(f"final FEN {tr.board.fen()}\nlog: {common.rel(od / 'events.jsonl')}", flush=True)
 
 
@@ -1167,10 +1527,13 @@ def run_replay(args):
     od = cvn.out_dir("replay")
     engine = StockfishPrior() if args.engine_prior else None
     tr = GameStateTracker(clf, proj, fen=args.fen or start.get("fen"), promotion=args.promotion, log_dir=od,
-                          save_frames=False, engine=engine, parallax=None if args.no_parallax else "auto")
+                          save_frames=False, engine=engine, parallax=None if args.no_parallax else "auto",
+                          register=not args.no_register)
     for r in rows:
         ev = tr.evaluate(cv2.imread(str(d / r["file"])), r["t"])
-        print(f"{r['file']}: {ev['type']:10s} {ev.get('san', '')}  {ev.get('message', '')}")
+        rg = ev.get("registration")
+        drift = f"  [drift {rg['dx']:+.1f},{rg['dy']:+.1f} px]" if rg else ""
+        print(f"{r['file']}: {ev['type']:10s} {ev.get('san', '')}  {ev.get('message', '')}{drift}")
     print(f"final FEN {tr.board.fen()}")
     if engine is not None:
         engine.close()
@@ -1189,6 +1552,9 @@ def main():
     ap.add_argument("--replay", metavar="DIR", help="re-run on the frames saved by a live session")
     ap.add_argument("--no-parallax", action="store_true", help="geometry-free one-rank overhang rules instead of the "
                                                                "height-aware model (board.yaml piece_heights_mm)")
+    ap.add_argument("--no-register", action="store_true", help="no camera-drift registration (comparison runs)")
+    ap.add_argument("--release-torque", action="store_true",
+                    help="disable follower torque at the end (default: never; the arm keeps holding its pose)")
     args = ap.parse_args()
     run_replay(args) if args.replay else run_live(args)
 

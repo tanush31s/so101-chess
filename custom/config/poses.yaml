@@ -3,8 +3,11 @@
 # square_classifier.py / board_projector.py --save-pose NAME (read-only joint read). Motion between watch_pose and
 # verify_pose happens ONLY in game_state_tracker.py --allow-motion after a typed MOVE confirmation (arm_motion.py).
 watch_pose:
-  joints: [-5.187, -27.165, -7.429, 86.681, 98.418, 1.252]
+  joints: [-7.736, -57.495, 6.11, 91.516, 96.835, 1.252]
   source: square_classifier.py --calibrate-empty --save-pose
-  time: '2026-12-09T21:45:12'
+  time: '2026-12-10T14:09:37'
 verify_pose: {joints: null}
-motion: {max_speed_dps: 30.0, settle_s: 0.8, tol_deg: 1.0, return_tol_deg: 1.0, max_joint_delta_deg: 75.0}
+# motion.watch_droop_deg: {joint: deg} added to the watch_pose goal by arm_motion.py (move_to_watch / return from
+# verify_pose) to cancel gravity sag under torque, e.g. {wrist_flex: 1.0}; settle error is measured vs the pose.
+motion: {max_speed_dps: 30.0, settle_s: 0.8, tol_deg: 1.0, return_tol_deg: 1.0, max_joint_delta_deg: 75.0,
+  watch_droop_deg: {}}

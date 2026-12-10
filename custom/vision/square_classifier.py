@@ -21,7 +21,10 @@ Calibration (two snapshots at the watch pose; no motion):
                                           empties the model also reads as empty (overlap squares such as d6 / f6 are
                                           left out), and disabled per square type if any start piece would pass it.
 Use:
-  --test [--image f.png]                  classify one frame: ASCII board + confidences + overlay
+  --test [--image f.png] [--fen FEN]      classify one frame: ASCII board + confidences + overlay. The frame is first
+                                          registered (board_projector.GridRegistration) on the inner corners that FEN
+                                          (default: the start position) leaves clear, and the measured camera drift is
+                                          printed; --no-register skips that
   --train-from DIR                        re-run both calibrations offline from a saved calibration directory
   --lock-camera                           re-lock the baseline's own camera controls, read them back + verify, check the
                                           cleared board still matches the baseline, store the complete control record
@@ -34,6 +37,12 @@ Use:
                   rank toward the camera (Qd3 over d2); thresholds from the training empties, floors col_med 6 /
                   col_frac 0.45, disabled per square type if any start piece would pass it (pieces_under_gate).
   --feature-mode flat                     (--calibrate-empty / --train-from) the previous base-footprint-only model
+  column edge veto  col_edge = median over the height bins of the across-band L* step in excess of the empty board's;
+                  >= COL_EDGE_VETO (5) keeps the base reading although the column is clean (a piece pushed off-centre
+                  leaves its silhouette edge in the band). No retraining: computed from the stored column baseline.
+
+Torque: the follower is only READ (joints once, read-only); torque is never changed, so a held arm stays held. Only
+--release-torque disables it at the end (after an Enter prompt: support the arm).
 
 Features (per square, on its 32 x 32 rectified patch, after a robust global brightness gain vs the baseline; every
 difference is shift-tolerant: a pixel is compared with the best-matching baseline pixel within +-SHIFT_PX, so a sheet
@@ -67,7 +76,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common_vision as cvn  # noqa: E402
 from common_vision import common  # noqa: E402
-from board_projector import BoardProjector, all_squares  # noqa: E402
+from board_projector import (BoardProjector, GridRegistration, all_squares, measure_grid_reference,  # noqa: E402
+                             reference_array)
 
 CLASSES = ("empty", "white", "black")
 FEATURES = ("d_core", "d_full", "frac_core", "d_grad", "dL_core", "L_chg", "C_chg", "p90_L_diff", "edge_frac")
@@ -112,6 +122,12 @@ COLUMN_FEATURES = ("col_med", "col_frac")      # median dE over the column bins;
 COL_GATE_FLOORS = {"col_med": 6.0, "col_frac": 0.45}   # < half the column changed: occlusion / bleed only
 SPINE_MIN_BINS = 5     # fewer valid (in-frame) column bins: no column reading for that square
 SPINE_MAX_SHIFT_PX = 3.0   # the stored column pixels must match the current projection within this, else no column gate
+COL_EDGE_VETO = 5.0    # column edge veto: col_edge (L* units) >= this keeps the base reading although the column is clean.
+                       # col_edge = median over the column's height bins of the across-band L* step (max over the n_w
+                       # samples) in excess of the empty board's (max over the baseline shifts). A piece pushed off-centre
+                       # leaves the column's colour mostly sheet (col_med low) but puts its silhouette edge inside the band
+                       # (measured, game_20261210_141147: knocked d6 pawn 10.3; centred pieces 6.5-27; empties <= 0.9;
+                       # empty d2 behind Qd3 1.3). A piece entirely outside the band (a7, 1.4-2.8) is not rescued.
 
 
 def _sample(img: np.ndarray, uv: np.ndarray) -> np.ndarray:
@@ -286,8 +302,37 @@ class SquareClassifier:
         return "model" in self.base
 
     def projector(self, q6=None, size=None) -> BoardProjector:
-        """The calibration-time projector (incl. a refined H) at the CURRENT joints / frame size."""
-        return BoardProjector.from_dict(self.base["projector"], q6=q6, size=size)
+        """The calibration-time projector (incl. a refined H) at the CURRENT joints / frame size, carrying the drift
+        zero reference (.registration_ref: the inner-corner pixels measured in the calibration frames)."""
+        p = BoardProjector.from_dict(self.base["projector"], q6=q6, size=size)
+        p.registration_ref = self.registration_ref(p.size)
+        return p
+
+    def registration_ref(self, size=None):
+        """(49, 2) inner-corner pixels of the calibration's empty-board frames (NaN = not measured) at frame `size`:
+        the drift zero point (GridRegistration ref). Stored by --calibrate-empty; for a baseline saved before that,
+        measured once from its saved empty_*.png frames (in memory, nothing written). None if unavailable."""
+        reg = self.base.get("registration")
+        if reg is None:
+            if not hasattr(self, "_reg_lazy"):
+                self._reg_lazy = self._measure_reference_from_source()
+            reg = self._reg_lazy
+        return reference_array(reg, size)
+
+    def _measure_reference_from_source(self) -> dict | None:
+        src = self.base.get("source")
+        if not src or "projector" not in self.base:
+            return None
+        d = Path(src) if Path(src).is_absolute() else common.REPO / src
+        files = sorted(d.glob("empty_*.png")) if d.is_dir() else []
+        frames = [f for f in (cv2.imread(str(p)) for p in files) if f is not None]
+        size = tuple(self.base.get("size") or ())
+        if not frames or (size and (frames[0].shape[1], frames[0].shape[0]) != size):
+            return None
+        reg = measure_grid_reference(frames, BoardProjector.from_dict(self.base["projector"], size=size or None))
+        print(f"NOTE: baseline has no stored drift reference: measured from {len(frames)} empty frames in "
+              f"{common.rel(d)} ({reg['n']}/49 corners, {reg['method']}); --calibrate-empty stores it", flush=True)
+        return reg
 
     # ------------------------------------------------------------------ features
     def _patches(self, frame, projector, with_clip: bool = False):
@@ -323,6 +368,7 @@ class SquareClassifier:
         edge_frac = (_grad_mag(lab[..., 0])[:, CORE] > thr[:, None]).mean(1)
         self.last_gain, self.last_offset, self.last_photometric_raw = gain, offset, raw
         self.last_L = lab[..., 0].astype(np.float32)                    # normalised L* patches (patch_delta)
+        self.last_col_edge = None
         self.last_column, self.last_spine = (self.column_features(frame, projector, gain, offset)
                                              if self.mode == FEATURE_MODE else (None, None))
         return np.column_stack([d_core, d_full, frac_core, d_grad, dL_core, L_chg, C_chg,
@@ -347,11 +393,16 @@ class SquareClassifier:
         differencing), median over the samples across each height bin; L* normalised with the frame's photometric fit."""
         uv = self._spine_pixels(projector)
         nz = len(self.base.get("column", COLUMN)["z_mm"])
+        self.last_col_edge = None
         if uv is None:
             return np.full((64, 2), np.nan), np.full((64, nz), np.nan)
         cur = _lab(_sample(frame, uv))
         cur[..., 0] = (cur[..., 0] - offset) / gain
         dE = np.sqrt(((cur[None] - self.arr["base_spine_lab"]) ** 2).sum(-1)).min(0)      # (64, nz, nw)
+        # across-band L* step (see COL_EDGE_VETO): current minus the empty board's largest (over the shifts)
+        step_cur = np.abs(np.diff(cur[..., 0], axis=-1)).max(-1)                              # (64, nz)
+        step_base = np.abs(np.diff(self.arr["base_spine_lab"][..., 0], axis=-1)).max(-1).max(0)
+        edge = step_cur - step_base
         prof = np.median(dE, axis=2)
         h, w = frame.shape[:2]
         s = float(self.base.get("column", COLUMN)["shift_px"])
@@ -363,6 +414,7 @@ class SquareClassifier:
             warnings.simplefilter("ignore", RuntimeWarning)          # all-NaN rows (no column reading) -> NaN
             med = np.nanmedian(np.where(n_ok[:, None] >= SPINE_MIN_BINS, prof, np.nan), axis=1)
             frac = np.nansum(prof > DE_TAU, axis=1) / np.maximum(n_ok, 1)
+            self.last_col_edge = np.nanmedian(np.where(inside & (n_ok[:, None] >= SPINE_MIN_BINS), edge, np.nan), axis=1)
         frac = np.where(n_ok >= SPINE_MIN_BINS, frac, np.nan)
         return np.column_stack([med, frac]), prof
 
@@ -470,15 +522,64 @@ class SquareClassifier:
         self.arr["empty_feats"] = np.stack([e[0] for e in empty])                             # (k, 64, F)
         if feature_mode == FEATURE_MODE:
             self.arr["empty_cols"] = np.stack([e[1] for e in empty])                          # (k, 64, 2)
+        reg = measure_grid_reference(frames, projector)       # drift zero point: these frames' own corner pixels
+        self.base["registration"] = reg
         print(f"empty baseline: {len(frames)} frames, light L {np.mean(L_sq[LIGHT]):.1f} / dark L "
               f"{np.mean(L_sq[~LIGHT]):.1f}, projection {'refined: ' + str(projector.refine_source) if projector.h_valid() else 'FK'}",
               flush=True)
+        vp = reg.get("vs_projection_px") or {}
+        if reference_array(reg) is not None:
+            print(f"drift zero reference: {reg['n']}/49 inner corners measured ({reg['method']}); the projection is off "
+                  f"them by median {vp.get('median')} px (max {vp.get('max')})", flush=True)
+        else:
+            print(f"WARNING: drift zero reference NOT measured ({reg['n']}/49 corners, {reg['method']}): drift "
+                  f"registration falls back to the projected corners", flush=True)
+
+    def _register_start(self, frames, projector: BoardProjector, board: chess.Board) -> list:
+        """Zero-reference the start capture: measure each frame's drift against the empty-board corners (the clear
+        corners of `board`, a fresh estimate from (0, 0): consensus + max_step_px) and warp it back onto the empty
+        frames' pixel grid, so the piece models and the empty baseline share one pixel grid and --test / the tracker
+        start at (0, 0). Recorded in base['registration']['start']; frames returned unchanged without a reference."""
+        if projector is None or not hasattr(projector, "_board_to_px"):
+            return list(frames)
+        try:
+            ref = self.registration_ref(projector.size)
+            if ref is None:
+                return list(frames)
+            if "registration" not in self.base and getattr(self, "_reg_lazy", None):
+                self.base["registration"] = self._reg_lazy          # persisted with this baseline from now on
+            import game_state_tracker as gst                          # lazy: the tracker imports this module
+            try:
+                model = gst.ParallaxModel.from_projector(projector)
+            except Exception:
+                model = None
+            idx = gst.free_corners(board, model, str(getattr(projector, "orientation", "black")))
+            out, log = [], []
+            for f in frames:
+                reg = GridRegistration(projector, ref=ref)
+                r = reg.estimate(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) if f.ndim == 3 else f, idx)
+                out.append(reg.stabilise(f))
+                log.append({k: r.get(k) for k in ("ok", "dx", "dy", "n", "n_clear", "reason")})
+        except Exception as e:                                        # never blocks training: frames as captured
+            print(f"NOTE: start frames not registered ({type(e).__name__}: {e})", flush=True)
+            return list(frames)
+        self.base.setdefault("registration", {})["start"] = log
+        dxy = np.array([[e["dx"], e["dy"]] for e in log if e["ok"]], float)
+        bad = [e for e in log if not e["ok"]]
+        if len(dxy):
+            print(f"start frames vs the empty-board corners: drift dx {np.median(dxy[:, 0]):+.2f} px, "
+                  f"dy {np.median(dxy[:, 1]):+.2f} px ({len(dxy)}/{len(log)} frames registered)", flush=True)
+        if bad:
+            print(f"WARNING: {len(bad)}/{len(log)} start frames NOT registered ({bad[0]['reason']}): if the camera "
+                  f"moved between --calibrate-empty and --calibrate-start, recapture both", flush=True)
+        return out
 
     def calibrate_start(self, frames, projector: BoardProjector, board: chess.Board | None = None, strict: bool = True):
         """Train on frames of a KNOWN position (default: the starting position). strict: the frames must match the
         empty-board baseline photometrically (photometric_match), else CalibrationMismatch (--force: warning only)."""
         y = labels_from_board(board or chess.Board())
         empty_hint = y == 0
+        frames = self._register_start(frames, projector, board or chess.Board())
         Xs, Cs = [], []
         for f in frames:
             Xs.append(self.features(f, projector, empty_hint))
@@ -730,6 +831,11 @@ class SquareClassifier:
         p = self.predict_proba(X)
         base_gated = self.gate_mask(X)
         col_gated = self.column_gate_mask(C)
+        E = self.last_col_edge
+        col_vetoed = np.zeros(64, bool)
+        if E is not None:                  # an edge inside the column: a piece pushed off-centre, keep the base reading
+            col_vetoed = col_gated & (np.nan_to_num(E, nan=-np.inf) >= COL_EDGE_VETO)
+            col_gated = col_gated & ~col_vetoed
         gated = base_gated | col_gated
         if gated.any():
             p = p.copy()
@@ -745,10 +851,13 @@ class SquareClassifier:
         if C is not None:
             for i in range(64):
                 per[SQUARES[i][0]].update(col_med=None if np.isnan(C[i, 0]) else round(float(C[i, 0]), 2),
-                                          col_frac=None if np.isnan(C[i, 1]) else round(float(C[i, 1]), 3))
+                                          col_frac=None if np.isnan(C[i, 1]) else round(float(C[i, 1]), 3),
+                                          col_edge=None if E is None or np.isnan(E[i]) else round(float(E[i]), 2),
+                                          column_vetoed=bool(col_vetoed[i]))
         a, b = self.last_photometric_raw
         return {"probs": p, "states": states, "conf": conf, "outlier": outlier, "per_square": per,
-                "column": C, "column_gated": col_gated, "spine": self.last_spine, "feature_mode": self.mode,
+                "column": C, "column_gated": col_gated, "column_vetoed": col_vetoed, "col_edge": E,
+                "spine": self.last_spine, "feature_mode": self.mode,
                 "features": X, "patch_L": self.last_L, "gain": self.last_gain, "offset": self.last_offset,
                 "photometric_ok": bool(GAIN_BOUNDS[0] <= a <= GAIN_BOUNDS[1] and abs(b) <= OFFSET_BOUND),
                 "photometric_raw": [round(a, 3), round(b, 2)]}
@@ -931,6 +1040,23 @@ def cmd_test(args):
         finally:
             cap.release()
     proj = clf.projector(q6=q6, size=(frame.shape[1], frame.shape[0]))
+    raw, reg = frame, None
+    if not args.no_register:
+        import game_state_tracker as gst     # lazy: the tracker imports this module
+        board = chess.Board(args.fen) if args.fen else chess.Board()
+        kept, info = gst.revalidate_h(proj, frame, board)
+        moved = info.get("joint_dev_deg") is not None and info["joint_dev_deg"] > 0.3
+        if moved:
+            print(f"projection: {'refined H kept (registered)' if kept else 'FK'}; joints off the calibrated pose by "
+                  f"{info['joint_dev_deg']:.2f} deg ({info.get('reason') or 'registration ok'})", flush=True)
+        # from (0, 0) = the calibration frames, at most max_step_px; only joints off the calibrated pose (the arm
+        # really moved) allow a larger first step
+        frame, reg = gst.register_frame(proj, frame, board, moved=moved)
+        src = ("calibration corners" if reg.get("ref") == "calibration"
+               else "PROJECTED corners (no calibration reference: re-run --calibrate-empty)")
+        print(f"camera drift since calibration: dx {reg['dx']:+.2f} px, dy {reg['dy']:+.2f} px "
+              f"({reg.get('model') or 'none'} on {reg.get('n', 0)} of {reg.get('n_clear', 0)} clear corners; "
+              f"reference: {src}{'' if reg['ok'] else '; NOT applied: ' + str(reg.get('reason'))})", flush=True)
     res = clf.classify(frame, proj)
     print(ascii_board(res["states"], res["conf"], "white"))
     low = [n for n, d in res["per_square"].items() if d["conf"] < 0.6]
@@ -944,12 +1070,17 @@ def cmd_test(args):
               f"run --lock-camera; if it still fails, --calibrate-empty + --calibrate-start")
     gated = [n for n, d in res["per_square"].items() if d["empty_gate"]]
     colg = [n for n, d in res["per_square"].items() if d.get("column_gate")]
+    vet = [n for n, d in res["per_square"].items() if d.get("column_vetoed")]
     print(f"{len(gated)} squares matched their empty baseline (empty gate; {len(colg)} by their clean 3D column, "
           f"feature_mode {res['feature_mode']})")
+    if vet:
+        print(f"column edge veto (clean column but an edge in it: piece off-centre? re-centre it): {', '.join(vet)}")
     od = cvn.out_dir("classify")
-    cv2.imwrite(str(od / "frame.png"), frame)
+    cv2.imwrite(str(od / "frame.png"), raw)
     cv2.imwrite(str(od / "classified.jpg"), draw_states(frame, proj, res))
     (od / "result.json").write_text(json.dumps(res["per_square"], indent=1))
+    if reg is not None:            # frame.png is the RAW camera frame (re-test it with --image); the overlay is drawn
+        (od / "registration.json").write_text(json.dumps(reg, indent=1, default=str))   # on the registered one
     print(f"overlay: {common.rel(od / 'classified.jpg')}")
 
 
@@ -1045,17 +1176,27 @@ def main():
     ap.add_argument("--feature-mode", default=FEATURE_MODE, choices=[FEATURE_MODE, "flat"],
                     help="--calibrate-empty / --train-from: '3d_column' (base footprint + upright column gate, "
                          "default) or 'flat' (base footprint only, as before 2026-12-09)")
+    ap.add_argument("--fen", help="--test: the position on the board (default: start); picks the registration corners")
+    ap.add_argument("--no-register", action="store_true", help="--test: no camera-drift registration")
+    ap.add_argument("--release-torque", action="store_true",
+                    help="disable follower torque at the end (default: never; the arm keeps holding its pose)")
     args = ap.parse_args()
-    if args.calibrate_empty:
-        cmd_calibrate_empty(args)
-    elif args.calibrate_start:
-        cmd_calibrate_start(args)
-    elif args.test:
-        cmd_test(args)
-    elif args.lock_camera:
-        cmd_lock_camera(args)
-    else:
-        cmd_train_from(args)
+    try:
+        if args.calibrate_empty:
+            cmd_calibrate_empty(args)
+        elif args.calibrate_start:
+            cmd_calibrate_start(args)
+        elif args.test:
+            cmd_test(args)
+        elif args.lock_camera:
+            cmd_lock_camera(args)
+        else:
+            cmd_train_from(args)
+    finally:
+        if args.release_torque and not (args.no_serial or args.image or args.train_from):
+            input("--release-torque: support the arm, then press Enter to disable follower torque ")
+            cvn.release_follower_torque()
+            print("follower torque disabled", flush=True)
 
 
 if __name__ == "__main__":

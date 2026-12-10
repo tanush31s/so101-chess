@@ -51,6 +51,37 @@
 22. Option C: GameStateTracker on those renders resolves 12. Qxd3 (not Qd2) and 12... Rb1 (36 mm rook on b1) with no
     verify_manual; Qxd3 beats Qd2 on the height-aware score AND the frame-delta transition score (the pre-move reference
     frame is kept with its overhang outlier squares masked); flat + one-rank rules reproduces the live 12. Qd2.
+23. Take-backs and board_mismatch (synthetic rig): a move put back is undone ('takeback', one ply per still period) --
+    a capture (12. Qxd3, d3 pawn restored), the live 19. Qd2 -> e2 of game_20261209_224348, and O-O (rank 1, four
+    squares) -- then replayed; a lifted queen or a hand over a1-c2 is not a take-back; an out-of-turn h2-h3 is a
+    'board_mismatch' (logged once, never the delta reference) instead of a silent 'no_change'; the geometry-free
+    takeback_check (parallax=None) on clean probability maps.
+24. Camera-drift registration (synthetic rig): free_corners picks inner corners no piece's camera shadow reaches (pixel
+    truth: no piece pixel in their cornerSubPix windows); after a deliberate move (rearm) GridRegistration recovers
+    known translations (<= 0.1 px) and a 0.3 deg rotation (affine, <= 0.6 px), while a fresh estimate refuses the same
+    5 px step; a hand over a4-d6 never moves the estimate; a 3 px jump is ignored on every read and reported as
+    persistent on the 3rd; > 15 px -> one registration_lost event; the tracker resolves 12. Qxd3 / 12... Rb1 while
+    the camera creeps 0.5 -> 5.5 px (control without registration: 'occluded'); start-up keeps the refined H at
+    0.6 deg of joint creep when registration confirms it, FK at 2 deg.
+25. Rank-1 same-rank moves with low-contrast white pieces (dE ~ 15 vs cream): Qd1-c1, Rf1-e1, Kg1-h1 from move 10 of
+    game_20261210_141147 are 'move' with >= 3 nats margin, still and after the camera crept to (+5, -1) px with
+    registration; the same drift without registration is not read as the move.
+26. Column edge veto: a pawn pushed 0.3 square off-centre leaves a clean column (col_med < 6) but col_edge >= 5 keeps
+    its base reading (B; '.' without the veto); d2 under the d3 queen stays column-gated; flat baselines unchanged.
+27. Torque held: read_follower_joints / common_vision.get_joints never disable torque (a bus without the keyword is
+    closed via its port, never disconnect()); keep_torque=False and release_follower_torque only on request;
+    close_mover holds by default and releases only on a clean exit with --release-torque, after the prompt.
+28. PoseMover.move_to_watch (mock bus): from a rest pose 40 deg away (no start-pose check) to watch_pose in >= 120
+    samples x 20 ms, <= 30 deg/s, +5 deg backlash approach, gripper held; watch_droop_deg raises the goal and the
+    settle error is measured against the pose; delta >= 75 deg / out-of-range live pose / droop > 5 deg refused with
+    zero writes; Ctrl-C holds; verify_pose may be unset (Tier-2 move refused).
+29. Drift estimator consensus + step clamp + zero reference: the field false lock (13 of 30 clear corners agreeing on
+    dy -6.8 px) is rejected and the frame left untouched (the same read WOULD apply with the old gate); a whole-board
+    6.8 px jump with full consensus is ignored on every read (one registration_jump note, rearm() accepts it);
+    gradual creep 0.5 -> 5.5 px (0.5 and 2 px steps) is tracked to <= 0.2 px from (0, 0); with a projection 1.7 px
+    off the printed corners (a clicked H) --calibrate-empty measures the corners (the projection reads +1.7 px of
+    fake drift), the calibration frames and the start capture register at (0, 0), the start frames are logged, and
+    a baseline without a stored reference measures it from its saved empty frames.
 Nothing is written to custom/config/. Tests 1-6 are pinned to the archived toy-board run (archive_toy24mm/).
 """
 
@@ -1766,6 +1797,707 @@ def test_option_c_tracker():
           f"{ev[2].get('san')}")
 
 
+FEN19 = "r2q1rk1/p4ppp/1p6/3p4/3b4/1B6/PP2QPPP/R4RK1 w - - 0 19"   # game_20261209_224348 before 19. Qd2
+FEN_OO = "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"
+
+
+def test_takeback():
+    print("23. take-backs (last move put back -> auto-undo, one ply per still period) and board_mismatch", flush=True)
+    import contextlib
+    import io
+    from game_state_tracker import takeback_check
+    sc = _rig_scene()
+    clf = sc.clfs["3d_column"]
+    rng = np.random.default_rng(23)
+    render = lambda b: sc.rig.render(b, rng)                                   # noqa: E731
+
+    def after(fen, *sans):
+        b = chess.Board(fen)
+        for s in sans:
+            b.push_san(s)
+        return b
+
+    def tracker(fen):
+        return GameStateTracker(clf, sc.proj, fen=fen, save_frames=False, parallax="auto")
+
+    def feed(tr, frames, t0=0.0):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return [tr.evaluate(fr, t0 + float(i)) for i, fr in enumerate(frames)]
+
+    def kinds(evs):
+        return [(e["type"], e.get("san")) for e in evs]
+
+    def top_tr(ev):
+        top = (ev.get("scores") or {}).get("top") or ev.get("top") or [{}]
+        return top[0].get("transition", 0.0)
+
+    # a. capture take-back: the black pawn reappears on d3, the queen goes back to d1
+    tr = tracker(FEN12)
+    evs = feed(tr, [sc.frames[0], sc.frames[1], render(chess.Board(FEN12)), render(sc.boards[1])])
+    check(kinds(evs) == [("no_change", None), ("move", "Qxd3"), ("takeback", "Qxd3"), ("move", "Qxd3")]
+          and evs[2]["fen"] == FEN12 and top_tr(evs[3]) > 0 and not any(e["type"] == "verify_manual" for e in evs),
+          f"capture: {kinds(evs)}; after the take-back FEN == FEN12 (d3 pawn back): {evs[2]['fen'] == FEN12}; "
+          f"take-back margin {evs[2].get('margin_vs_none')} / {evs[2].get('margin_vs_best')} nats, changed "
+          f"{evs[2].get('changed_squares')}; replayed Qxd3 transition {top_tr(evs[3])}")
+
+    # b + d. the live case (19. Qd2, queen back on e2), then one ply per still period, then Qd2 replayed
+    b19, bq = chess.Board(FEN19), after(FEN19, "Qd2")
+    tr = tracker(FEN19)
+    evs = feed(tr, [render(b19), render(bq), render(b19)])
+    e1 = evs[1]
+    check(kinds(evs) == [("no_change", None), ("move", "Qd2"), ("takeback", "Qd2")] and tr.board.fen() == FEN19
+          and "d1" not in e1.get("disagree_best", []),
+          f"19. Qd2 then the queen back on e2: {kinds(evs)} -> FEN {tr.board.fen()} (white to move); d1 under the d2 "
+          f"queen: overhang {e1.get('overhang_squares')}, not a disagreement")
+    still = render(b19)                                 # the take-back position, board left untouched
+    n0, ply0 = tr.n_eval, len(tr.board.move_stack)
+    with contextlib.redirect_stdout(io.StringIO()):
+        outs = [tr.observe(still, 10.0 + 0.5 * k) for k in range(int(2 * tr.reeval_s / 0.5) + 4)]
+    check(all(o is None for o in outs) and tr.n_eval == n0 and len(tr.board.move_stack) == ply0,
+          f"one ply per still period: {len(outs)} still frames over {0.5 * len(outs):.1f} s (> 2 x reeval_s "
+          f"{tr.reeval_s}) -> {tr.n_eval - n0} further reads, move stack {ply0} -> {len(tr.board.move_stack)}")
+    ev = feed(tr, [render(bq)], t0=30.0)[0]
+    check(ev["type"] == "move" and ev["san"] == "Qd2" and top_tr(ev) > 0,
+          f"Qd2 replayed: {ev['type']} {ev.get('san')} (transition {top_tr(ev)} vs the take-back frame)")
+
+    # c. castling taken back (rank 1: e1, f1, g1, h1)
+    boo = chess.Board(FEN_OO)
+    tr = tracker(FEN_OO)
+    evs = feed(tr, [render(boo), render(after(FEN_OO, "O-O")), render(boo)])
+    check(kinds(evs) == [("no_change", None), ("move", "O-O"), ("takeback", "O-O")] and tr.board.fen() == FEN_OO
+          and set(evs[2].get("changed_squares", [])) >= {"e1", "f1", "g1", "h1"},
+          f"O-O: {kinds(evs)}; changed {evs[2].get('changed_squares')}; castling rights restored "
+          f"({tr.board.fen().split()[2]})")
+
+    # e. no false take-back: queen lifted (d2 and e2 empty); a hand over a1-c2 on the take-back frame
+    tr = tracker(FEN19)
+    feed(tr, [render(b19), render(bq)])
+    fen_q = tr.board.fen()
+    lifted = bq.copy()
+    lifted.remove_piece_at(chess.D2)
+    e_l = feed(tr, [render(lifted)], t0=5.0)[0]
+    f = np.array([-0.7, 2.7, 2.7, -0.7], float)
+    r = np.array([-1.5, -1.5, 2.6, 2.6], float)
+    hand = render(b19)
+    uv = sc.proj.board_to_pixel(f, r, np.zeros(4))
+    cv2.fillPoly(hand, [np.round(uv).astype(np.int32)], (70, 90, 120))
+    e_h, e_c = feed(tr, [hand, render(b19)], t0=6.0)
+    check(e_l["type"] != "takeback" and e_h["type"] != "takeback" and e_c["type"] == "takeback" and e_c["san"] == "Qd2"
+          and tr.board.fen() == FEN19,
+          f"queen lifted: {e_l['type']} {e_l.get('squares') or ''}; hand over a1-c2: {e_h['type']}; FEN kept "
+          f"{fen_q == e_h['fen']}; hand gone: {e_c['type']} {e_c.get('san')}")
+
+    # f. board_mismatch: an out-of-turn h2-h3 after 19. Qd2 is reported, logged once, never the delta reference
+    tr = tracker(FEN19)
+    feed(tr, [render(b19), render(bq)])
+    ref0, fen_q = tr.ref_L, tr.board.fen()
+    bad = bq.copy()
+    bad.remove_piece_at(chess.H2)
+    bad.set_piece_at(chess.H3, chess.Piece(chess.PAWN, chess.WHITE))
+    fb = render(bad)
+    evs = feed(tr, [fb, fb, fb], t0=5.0)
+    logged = [h for h in tr.history if h["event"] == "board_mismatch"]
+    sq = evs[0].get("squares") or []
+    check(all(e["type"] == "board_mismatch" for e in evs) and "h3" in sq and set(sq) <= {"h2", "h3"}
+          and len(logged) == 1 and tr.ref_L is ref0 and tr.board.fen() == fen_q,
+          f"out-of-turn h2-h3: {[e['type'] for e in evs]} squares {sq}; logged {len(logged)}x; reference kept "
+          f"{tr.ref_L is ref0}; FEN kept {tr.board.fen() == fen_q}; status '{tr.status}'")
+    n0 = tr.n_eval
+    with contextlib.redirect_stdout(io.StringIO()):
+        for k in range(16):
+            tr.observe(fb, 20.0 + 0.5 * k)
+    e_r = feed(tr, [render(bq)], t0=40.0)[0]
+    check(tr.n_eval - n0 >= 3 and e_r["type"] == "no_change" and tr.ref_L is not ref0,
+          f"board_mismatch is re-read every reeval_s ({tr.n_eval - n0 - 1} re-reads in 7.5 s still); h-pawn restored: "
+          f"{e_r['type']}, new delta reference {tr.ref_L is not ref0}")
+
+    # g. geometry-free (parallax=None) takeback_check on clean probability maps
+    b = chess.Board()
+    for s in ("e4", "e5", "Nf3"):
+        b.push_san(s)
+    p1, p2 = b.copy(), b.copy()
+    p1.pop()
+    p2.pop()
+    p2.pop()
+    tb1 = takeback_check(b, clean_probs(labels_from_board(p1)))
+    tb0 = takeback_check(b, clean_probs(labels_from_board(b)))
+    tb2 = takeback_check(b, clean_probs(labels_from_board(p2)))
+    b.pop()
+    tb2b = takeback_check(b, clean_probs(labels_from_board(p2)))
+    empty = takeback_check(chess.Board(), clean_probs(labels_from_board(chess.Board())))
+    check(tb1 and tb1["san"] == "Nf3" and tb0 is None and tb2 and tb2["san"] == "Nf3" and tb2b and tb2b["san"] == "e5"
+          and empty is None,
+          f"geometry-free: put-back Nf3 -> {tb1 and tb1['san']} ({tb1 and tb1['margin_vs_none']} nats); current "
+          f"position -> {tb0}; both plies back -> {tb2 and tb2['san']} now, then {tb2b and tb2b['san']}; no move "
+          f"stack -> {empty}")
+
+
+
+# --------------------------------------------------------------------------- 24. camera-drift registration
+def _warp(img, M):
+    return cv2.warpAffine(img, np.float32(M), (img.shape[1], img.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+
+
+def _T(dx, dy):
+    return [[1.0, 0.0, dx], [0.0, 1.0, dy]]
+
+
+def test_registration():
+    print("24. camera-drift registration (GridRegistration on the clear inner corners) + tracker / start-up use", flush=True)
+    import contextlib
+    import io
+    from board_projector import GridRegistration, inner_corners_fr
+    from game_state_tracker import free_corners, revalidate_h, ParallaxModel
+    sc = _rig_scene()
+    proj, b0, b1 = sc.proj, sc.boards[0], sc.boards[1]
+    pm = ParallaxModel.from_projector(proj)
+    ref = proj._board_to_px(inner_corners_fr()).astype(np.float32)
+    # a. corner selection: every selected corner's cornerSubPix window shows only the printed grid (pixel truth: the
+    #    noise-free render with pieces == the empty render there)
+    rq = SynthRig(proj)
+    mk = lambda b: rq.render(b, np.random.default_rng(0), noise=0.0).astype(np.int16)  # noqa: E731
+    piece_px = np.abs(mk(b1) - mk(chess.Board(None))).max(2) > 8
+    idx1, strict = free_corners(b1, pm), free_corners(b1, None)
+    win = GridRegistration(proj).win + 1
+    dirty = [int(k) for k in idx1 if piece_px[int(ref[k, 1]) - win:int(ref[k, 1]) + win + 1,
+                                              int(ref[k, 0]) - win:int(ref[k, 0]) + win + 1].any()]
+    occ = labels_from_board(b1) != 0
+    from board_projector import corner_squares
+    check(len(idx1) >= 20 and not dirty and all(not occ[q] for k in strict for q in corner_squares(k)),
+          f"free_corners after 12. Qxd3: {len(idx1)} of 49 (height-aware shadows, 0.25-square margin), none with a "
+          f"piece pixel inside its +-{win} px window; geometry-free fallback {len(strict)} (all 4 squares empty)")
+    # b. accuracy on known drifts, after a deliberate arm move (rearm: the only way to step > 2.5 px in one read)
+    idx0 = free_corners(b0, pm)
+    for name, M in (("translation (+5, -1)", _T(5, -1)), ("translation (-3, +2)", _T(-3, 2)),
+                    ("rotation 0.3 deg", cv2.getRotationMatrix2D((640.0, 360.0), 0.3, 1.0))):
+        reg = GridRegistration(proj)
+        reg.rearm()
+        info = reg.estimate(cv2.cvtColor(_warp(sc.frames[0], M), cv2.COLOR_BGR2GRAY), idx0)
+        err = float(np.linalg.norm(reg._apply(reg.M, ref) - reg._apply(np.float32(M), ref), axis=1).max())
+        want = "affine" if "rotation" in name else "translation"
+        tol = 0.6 if want == "affine" else 0.1
+        check(info["ok"] and info["model"] == want and info["n"] >= 18 and err <= tol,
+              f"{name} (rearm): {info['model']} on {info['n']}/{info['n_clear']} corners, rms {info['rms']} px, max "
+              f"error over all 49 corners {err:.2f} px (<= {tol})")
+    fresh = GridRegistration(proj)
+    fi = fresh.estimate(cv2.cvtColor(_warp(sc.frames[0], _T(5, -1)), cv2.COLOR_BGR2GRAY), idx0)
+    check(not fi["ok"] and fi.get("jump") and np.allclose(fresh.shift_px(), 0),
+          f"fresh estimate (starts at (0, 0)) on the same +5 px frame: not applied ({fi['reason']})")
+    # c. a hand over part of the board: rejected by consensus or held, never applied wrongly
+    reg = GridRegistration(proj)
+    reg.rearm()
+    reg.estimate(cv2.cvtColor(_warp(sc.frames[0], _T(5, -1)), cv2.COLOR_BGR2GRAY), idx0)
+    hand = _warp(sc.frames[0], _T(5, -1)).copy()
+    poly = proj._board_to_px(np.array([[-0.5, 3.6], [3.4, 3.6], [3.4, 6.4], [-0.5, 6.4]])) + np.array([5.0, -1.0])
+    cv2.fillPoly(hand, [poly.round().astype(np.int32)], (120, 150, 205), cv2.LINE_AA)
+    hinfo = reg.estimate(cv2.cvtColor(hand, cv2.COLOR_BGR2GRAY), idx0)
+    hs = reg.shift_px()
+    check(np.allclose(hs, [5, -1], atol=0.3),
+          f"hand over a4-d6: {'held: ' + str(hinfo['reason']) if not hinfo['ok'] else 'consensus on ' + str(hinfo['n']) + ' corners'}"
+          f", estimate stays ({hs[0]:+.2f}, {hs[1]:+.2f})")
+    # d. a jump > 2.5 px is never applied (a persistent false lock agrees with itself); persistent -> reported
+    g8 = cv2.cvtColor(_warp(sc.frames[0], _T(8, -1)), cv2.COLOR_BGR2GRAY)
+    j = [reg.estimate(g8, idx0) for _ in range(3)]
+    hs = reg.shift_px()
+    check(not any(x["ok"] for x in j) and all(x.get("jump") for x in j) and not j[1].get("jump_persistent")
+          and j[2].get("jump_persistent") and np.allclose(hs, [5, -1], atol=0.3),
+          f"jump +3 px: ignored on all 3 reads ({j[0]['reason']}), reported as persistent on the 3rd; estimate stays "
+          f"({hs[0]:+.2f}, {hs[1]:+.2f})")
+    # e. tracker: Qxd3 then Rb1 while the camera creeps 0.5 -> 5.5 px; control without registration
+    def run(register):
+        tr = GameStateTracker(sc.clfs["3d_column"], proj, fen=FEN12, save_frames=False, register=register)
+        evs = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            for i, (fr, d) in enumerate(zip((sc.frames[0],) + tuple(sc.frames),
+                                            ((0.5, -0.2), (2.5, -0.6), (4.0, -1.0), (5.5, -1.5)))):
+                evs.append(tr.evaluate(_warp(fr, _T(*d)), float(i)))
+        return tr, evs
+    tr, evs = run(True)
+    rg = [e.get("registration") or {} for e in evs]
+    check([e.get("san") for e in evs[2:]] == ["Qxd3", "Rb1"] and all(e["type"] != "occluded" for e in evs)
+          and abs(rg[-1].get("dx", 0) - 5.5) < 0.2 and abs(rg[-1].get("dy", 0) + 1.5) < 0.2
+          and all(r.get("ok") for r in rg) and any(h["event"] == "registration_drift" for h in tr.history),
+          f"tracker, camera creeping 0.5 -> 5.5 px: {[(e['type'], e.get('san')) for e in evs]}; every read updated "
+          f"(last dx {rg[-1].get('dx')}, dy {rg[-1].get('dy')}, {rg[-1].get('model')} on {rg[-1].get('n')}, ref "
+          f"{rg[-1].get('ref')}); one drift note")
+    _, evc = run(False)
+    check(evc[-1]["type"] == "occluded",
+          f"control (--no-register): {[(e['type'], e.get('san')) for e in evc]} -- {evc[-1].get('message', '')[:70]}")
+    # f. drift beyond 15 px: one registration_lost event, the last good estimate is kept
+    tr = GameStateTracker(sc.clfs["3d_column"], proj, fen=FEN12, save_frames=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        for i, dx in enumerate(np.arange(1.0, 19.0, 1.8)):
+            tr.evaluate(_warp(sc.frames[0], _T(float(dx), 0.0)), float(i))
+    lost = [h for h in tr.history if h["event"] == "registration_lost"]
+    last = tr.reg.shift_px()
+    check(len(lost) == 1 and tr.reg.lost and 13.0 <= last[0] <= 15.0,
+          f"drift 1 -> 17.2 px in 1.8 px steps: {len(lost)} registration_lost event, estimate kept at "
+          f"{last[0]:+.1f} px ({lost[0]['message'][:60] if lost else ''}...)")
+    # g. start-up: joints 0.6 deg off the calibrated pose keep the refined H when registration confirms it; 2 deg -> FK
+    out = {}
+    for off in (0.6, 2.0):
+        q = Q_CAP.copy()
+        q[0] += off
+        p2 = BoardProjector.from_dict(proj.to_dict(), q6=q, size=RT)
+        with contextlib.redirect_stdout(io.StringIO()):
+            before = p2.h_valid()
+            kept, info = revalidate_h(p2, _warp(sc.frames[0], _T(4, -1)), b0)
+            out[off] = (before, kept, p2.h_valid(), info)
+    r6 = out[0.6][3].get("registration") or {}
+    check(out[0.6][:3] == (False, True, True) and r6.get("n", 0) >= 8 and out[2.0][:3] == (False, False, False),
+          f"start-up: shoulder_pan +0.6 deg -> refined H kept (registered on {r6.get('n')} corners, rms {r6.get('rms')}); "
+          f"+2.0 deg -> FK ({out[2.0][3].get('reason')})")
+
+
+# --------------------------------------------------------------------------- 25. low-contrast rank-1 same-rank moves
+FEN10 = "r2q1rk1/p3nppp/2ppp3/3p1b2/3P4/2N1PN2/PPP2PPP/R2Q1RK1 w - - 0 10"   # game_20261210_141147 after 9... O-O
+
+
+class LowLab(SynthRig):
+    """White pieces almost the colour of the cream squares (dE ~ 10-15, a dull matte finish under diffuse light), with a
+    slightly darker silhouette limb: the low-Lab case for rank-1 pieces on light squares."""
+    WHITE = np.array([196, 214, 224], float)
+
+    def render(self, board: chess.Board, rng, noise: float = 2.0) -> np.ndarray:
+        img = self.base.copy()
+        fc, rc, _ = self.cam
+        S = self.p.S * 1000.0
+        a = np.linspace(0, 2 * np.pi, 28, endpoint=False)
+        pcs = sorted(((-np.hypot(chess.square_file(q) - fc, chess.square_rank(q) + 1 - rc), q, pc)
+                      for q, pc in board.piece_map().items()), key=lambda x: x[0])
+        for _, q, pc in pcs:
+            f0, r0 = chess.square_file(q), chess.square_rank(q) + 1
+            h = cvn.piece_geometry()[pc.symbol().upper()][0]
+            col = self.WHITE if pc.color == chess.WHITE else self.BLACK
+            for z in np.arange(0.0, h + 1e-6, 0.75):
+                rho = float(piece_profile(pc.symbol(), z)) / S
+                uv = self.p.board_to_pixel(f0 + rho * np.cos(a), r0 + rho * np.sin(a), np.full(len(a), z))
+                pts = np.round(uv * 16).astype(np.int32)
+                cv2.fillConvexPoly(img, pts, tuple(float(c) for c in np.clip(col * (0.92 + 0.10 * z / h), 0, 255)),
+                                   lineType=cv2.LINE_AA, shift=4)
+                if pc.color == chess.WHITE:
+                    cv2.polylines(img, [pts], True, tuple(float(c) * 0.80 for c in col), 1, cv2.LINE_AA, shift=4)
+        out = img.astype(np.float32) * rng.uniform(0.99, 1.01) + rng.normal(0, noise, img.shape)
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def test_rank1_same_rank():
+    print("25. rank-1 same-rank moves (Qd1-c1, Rf1-e1, Kg1-h1) with low-contrast white pieces, with / without drift",
+          flush=True)
+    import contextlib
+    import io
+    proj = rig_projector()
+    rig = LowLab(proj, seed=4)
+    rng = np.random.default_rng(5)
+    clf = SquareClassifier()
+    with contextlib.redirect_stdout(io.StringIO()):
+        clf.calibrate_empty([rig.render(chess.Board(None), rng) for _ in range(5)], proj, locked={},
+                            source="low-Lab rig", feature_mode="3d_column")
+        clf.calibrate_start([rig.render(chess.Board(), rng) for _ in range(6)], proj, strict=False)
+    r = clf.classify(rig.render(chess.Board(), rng), proj)
+    n_ok = int((r["probs"].argmax(1) == labels_from_board(chess.Board())).sum())
+    wq = chess.parse_square("d1")
+    from square_classifier import _lab
+    pl = _lab(np.uint8([[rig.WHITE]]))[0, 0]
+    cl = _lab(np.uint8([[SynthRig.CREAM]]))[0, 0]
+    check(n_ok == 64, f"low-Lab start position {n_ok}/64 (white piece vs cream dE {np.linalg.norm(pl - cl):.1f}; "
+                      f"Qd1 read {sqc_name(r['probs'].argmax(1)[wq])} p {r['probs'][wq].max():.2f})")
+    b0 = chess.Board(FEN10)
+    f0 = rig.render(b0, rng)
+    for san in ("Qc1", "Re1", "Kh1"):
+        b1 = b0.copy()
+        b1.push_san(san)
+        f1 = rig.render(b1, rng)
+        res = {}
+        for label, drift, register in (("still", (0, 0), True), ("drift +5,-1", (5, -1), True),
+                                       ("drift, --no-register", (5, -1), False)):
+            tr = GameStateTracker(clf, proj, fen=FEN10, save_frames=False, register=register)
+            with contextlib.redirect_stdout(io.StringIO()):     # the camera creeps there (<= 2.5 px per read)
+                for k, a in enumerate((1 / 3, 2 / 3)):
+                    tr.evaluate(_warp(f0, _T(drift[0] * a, drift[1] * a)), -2.0 + k)
+                e0 = tr.evaluate(_warp(f0, _T(*drift)), 0.0)
+                e1 = tr.evaluate(_warp(f1, _T(*drift)), 1.0)
+            res[label] = (e0["type"], e1["type"], e1.get("san"), e1.get("margin_vs_next"), e1.get("recovered"))
+        ok = all(res[k][0] == "no_change" and res[k][1] == "move" and res[k][2] == san and (res[k][3] or 0) >= 3.0
+                 for k in ("still", "drift +5,-1"))
+        check(ok and res["drift, --no-register"][1] != "move",
+              f"{san}: still -> {res['still'][1]} {res['still'][2]} (margin "
+              f"{res['still'][3]}); drift + registration -> {res['drift +5,-1'][1]} {res['drift +5,-1'][2]} (margin "
+              f"{res['drift +5,-1'][3]}); drift without registration -> {res['drift, --no-register'][1]}")
+
+
+# --------------------------------------------------------------------------- 26. column edge veto
+def _render_offset(rig: SynthRig, board: chess.Board, rng, offsets: dict, noise: float = 2.0) -> np.ndarray:
+    """SynthRig.render with some pieces pushed off their square centre by (df, dr) squares."""
+    img = rig.base.copy()
+    fc, rc, _ = rig.cam
+    S = rig.p.S * 1000.0
+    a = np.linspace(0, 2 * np.pi, 28, endpoint=False)
+    at = {q: (chess.square_file(q) + offsets.get(q, (0, 0))[0], chess.square_rank(q) + 1 + offsets.get(q, (0, 0))[1])
+          for q in board.piece_map()}
+    for q in sorted(board.piece_map(), key=lambda q: -np.hypot(at[q][0] - fc, at[q][1] - rc)):
+        pc = board.piece_at(q)
+        f0, r0 = at[q]
+        h = cvn.piece_geometry()[pc.symbol().upper()][0]
+        col = rig.WHITE if pc.color == chess.WHITE else rig.BLACK
+        for z in np.arange(0.0, h + 1e-6, 0.75):
+            rho = float(piece_profile(pc.symbol(), z)) / S
+            uv = rig.p.board_to_pixel(f0 + rho * np.cos(a), r0 + rho * np.sin(a), np.full(len(a), z))
+            cv2.fillConvexPoly(img, np.round(uv * 16).astype(np.int32),
+                               tuple(float(c) for c in np.clip(col * (0.80 + 0.35 * z / h), 0, 255)),
+                               lineType=cv2.LINE_AA, shift=4)
+    out = img.astype(np.float32) * rng.uniform(0.99, 1.01) + rng.normal(0, noise, img.shape)
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def test_column_edge_veto():
+    print("26. column edge veto: an off-centre piece keeps its base reading; empty / overhung columns stay gated",
+          flush=True)
+    import square_classifier as sqc
+    sc = _rig_scene()
+    clf = sc.clfs["3d_column"]
+    a7 = chess.parse_square("a7")
+    frame = _render_offset(sc.rig, chess.Board(), np.random.default_rng(3), {a7: (0.3, 0.0)})
+    r = clf.classify(frame, sc.proj)
+    ps = r["per_square"]["a7"]
+    veto0 = sqc.COL_EDGE_VETO
+    try:
+        sqc.COL_EDGE_VETO = float("inf")                 # the same frame without the veto
+        rn = clf.classify(frame, sc.proj)
+    finally:
+        sqc.COL_EDGE_VETO = veto0
+    check(ps["column_vetoed"] and not ps["column_gate"] and ps["col_med"] < sqc.COL_GATE_FLOORS["col_med"]
+          and ps["col_edge"] >= sqc.COL_EDGE_VETO and ps["state"] == "black" and rn["per_square"]["a7"]["state"] == "empty",
+          f"a7 pawn 0.3 square off-centre: column clean (col_med {ps['col_med']}) but col_edge {ps['col_edge']} >= "
+          f"{sqc.COL_EDGE_VETO} -> vetoed, reads {ps['state']} (without the veto: {rn['per_square']['a7']['state']})")
+    r1 = clf.classify(sc.frames[1], sc.proj)
+    d2 = r1["per_square"]["d2"]
+    occ = r1["probs"].argmax(1)
+    emax = float(np.nanmax(np.where(occ == 0, r1["col_edge"], np.nan)))
+    check(d2["column_gate"] and not d2["column_vetoed"] and d2["state"] == "empty" and emax < 2.0
+          and not r1["column_vetoed"].any(),
+          f"after 12. Qxd3: d2 under the queen still column-gated (col_edge {d2['col_edge']}); max col_edge on empty "
+          f"squares {emax:.2f}; nothing vetoed")
+    rf = sc.clfs["flat"].classify(sc.frames[1], sc.proj)
+    check(rf["col_edge"] is None and not rf["column_vetoed"].any() and "col_edge" not in rf["per_square"]["d2"],
+          "flat baseline: no column, no col_edge, no veto (unchanged)")
+
+
+# --------------------------------------------------------------------------- 27. torque is held unless asked
+class _FakeFollowerBus:
+    def __init__(self, log, kw_ok=True):
+        self.log, self.kw_ok = log, kw_ok
+        self.port_handler = SimpleNamespace(closePort=lambda: log.append("closePort"))
+
+    def connect(self, handshake=True):
+        self.log.append(f"connect(handshake={handshake})")
+
+    def sync_read(self, what, **kw):
+        self.log.append(f"sync_read({what})")
+        return {j: float(i) for i, j in enumerate(common.JOINTS)}
+
+    def disable_torque(self, *a, **kw):
+        self.log.append("disable_torque")
+
+    def disconnect(self, *a, **kw):
+        if kw and not self.kw_ok:
+            raise TypeError("disconnect() got an unexpected keyword argument 'disable_torque'")
+        dt = kw.get("disable_torque", True)              # LeRobot's default: torque OFF
+        self.log.append(f"disconnect(disable_torque={dt})")
+        if dt:
+            self.log.append("disable_torque")
+
+
+def _fake_lerobot(log, kw_ok=True):
+    mod = SimpleNamespace(SOFollowerRobotConfig=lambda **kw: SimpleNamespace(**kw),
+                          SOFollower=lambda cfg: SimpleNamespace(bus=_FakeFollowerBus(log, kw_ok)))
+    return mod
+
+
+def test_torque_hold():
+    print("27. torque held by default: read-only joint reads, --release-torque only on request, close_mover", flush=True)
+    import os
+    from game_state_tracker import close_mover
+    bc = board_calibration
+    key = "lerobot.robots.so_follower"
+    saved = sys.modules.get(key)
+    os.environ.setdefault("SO101_FOLLOWER_PORT", "/dev/null-fake")
+    runs = {}
+    try:
+        for name, kw_ok, call in (("default", True, lambda: bc.read_follower_joints()),
+                                  ("old bus (no keyword)", False, lambda: bc.read_follower_joints()),
+                                  ("keep_torque=False", True, lambda: bc.read_follower_joints(keep_torque=False)),
+                                  ("common_vision.get_joints", True, lambda: cvn.get_joints(False)[0]),
+                                  ("release_follower_torque", True, lambda: bc.release_follower_torque())):
+            log = []
+            sys.modules[key] = _fake_lerobot(log, kw_ok)
+            q = call()
+            runs[name] = (log, q)
+    finally:
+        if saved is None:
+            sys.modules.pop(key, None)
+        else:
+            sys.modules[key] = saved
+    lg = {k: v[0] for k, v in runs.items()}
+    check("disconnect(disable_torque=False)" in lg["default"] and "disable_torque" not in lg["default"]
+          and np.allclose(runs["default"][1], np.arange(6)),
+          f"read_follower_joints(): {lg['default']}")
+    check("closePort" in lg["old bus (no keyword)"] and "disable_torque" not in lg["old bus (no keyword)"]
+          and not any(s.startswith("disconnect") for s in lg["old bus (no keyword)"]),
+          f"a bus without the keyword: the port is closed directly, never disconnect() (which disables torque): "
+          f"{lg['old bus (no keyword)']}")
+    check("disconnect(disable_torque=True)" in lg["keep_torque=False"],
+          f"keep_torque=False (only behind --release-torque): {lg['keep_torque=False']}")
+    check("disable_torque" not in lg["common_vision.get_joints"],
+          f"common_vision.get_joints (square_classifier / tracker / board_projector): {lg['common_vision.get_joints']}")
+    check(lg["release_follower_torque"].count("disable_torque") == 1
+          and "disconnect(disable_torque=False)" in lg["release_follower_torque"],
+          f"release_follower_torque(): {lg['release_follower_torque']}")
+
+    class M:
+        def __init__(self, at="watch_pose"):
+            self.at, self.calls = at, []
+
+        def move_to(self, target, start=None):
+            self.calls.append(f"move_to({target})")
+            self.at = target
+
+        def close(self, release_torque=False):
+            self.calls.append(f"close({release_torque})")
+
+    asked = []
+    out = {}
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        for name, args in (("clean", dict(clean=True)), ("clean at verify", dict(clean=True)),
+                           ("interrupted + --release-torque", dict(clean=False, release_torque=True)),
+                           ("clean + --release-torque", dict(clean=True, release_torque=True))):
+            m = M("verify_pose" if "verify" in name else "watch_pose")
+            res = close_mover(m, prompt=lambda s: asked.append(name), **args)
+            out[name] = (res, m.calls)
+    check(out["clean"] == ("held", ["close(False)"]) and out["clean at verify"] == ("held", ["move_to(watch_pose)",
+          "close(False)"]) and out["interrupted + --release-torque"] == ("held", ["close(False)"])
+          and out["clean + --release-torque"] == ("released", ["close(True)"]) and asked == ["clean + --release-torque"],
+          f"close_mover: default HOLD {out['clean']}; at verify -> back to watch, hold; interrupted -> hold even with "
+          f"--release-torque; clean + --release-torque -> Enter prompt, then {out['clean + --release-torque']}")
+
+
+# --------------------------------------------------------------------------- 28. PoseMover.move_to_watch
+def test_move_to_watch():
+    print("28. PoseMover.move_to_watch from any resting pose (mock bus): smooth, bounded, droop, zero-write refusals",
+          flush=True)
+    import arm_motion as am
+    W = np.array([3.0, -25.0, -20.0, 100.0, 100.0, 1.0])
+    lim = {j: (-150.0, 150.0) for j in am.JOINTS[:5]}
+    lim["gripper"] = (0.0, 100.0)
+    cfg = {"max_speed_dps": 30.0, "settle_s": 0.0, "tol_deg": 1.0, "return_tol_deg": 1.0, "max_joint_delta_deg": 75.0}
+    nosleep = dict(sleep=lambda s: None)
+    sl, ef, wf = (am.JOINTS.index(j) for j in ("shoulder_lift", "elbow_flex", "wrist_flex"))
+    rest = W + np.r_[0, 40.0, -40.0, 0, 0, 0] + np.r_[0, 0, 0, 0, 0, 7.0]
+    bus = MockBus(rest)
+    m = am.PoseMover({"watch_pose": W, "verify_pose": None}, cfg, bus=bus, limits=lim, **nosleep)
+    err = m.move_to_watch()
+    path = np.array(bus.writes)
+    v = np.abs(np.diff(np.vstack([rest, path]), axis=0))[:, :5].max() / 0.02
+    tail = path[-10:]
+    check(err < 1e-9 and m.at == "watch_pose" and np.allclose(path[-1], np.r_[W[:5], rest[5]]) and len(path) >= 120
+          and np.allclose(path[:, 5], rest[5]),
+          f"rest pose 40 deg away (shoulder_lift / elbow_flex; > 3 deg start tolerance): reached watch_pose in "
+          f"{len(path)} samples x 20 ms, gripper held at {rest[5]:.0f} %")
+    check(v <= 30.0 * 1.01, f"peak joint speed {v:.1f} deg/s <= max_speed_dps 30")
+    check(np.all(np.diff(tail[:, sl]) <= 1e-9) and np.all(np.diff(tail[:, wf]) <= 1e-9) and path[:, sl].max() > W[sl] + 4.9,
+          "final approach from +5 deg on shoulder_lift / wrist_flex (backlash)")
+    near = MockBus(W + np.r_[0, 1.0, 0, 0, 0, 0])
+    am.PoseMover({"watch_pose": W}, cfg, bus=near, limits=lim, **nosleep).move_to_watch(steps=120, dt=0.02)
+    check(len(near.writes) >= 120, f"1 deg away: still >= 120 samples ({len(near.writes)}): steps is a minimum")
+
+    class Sag(MockBus):                                       # gravity: lands 2 deg below the goal on wrist_flex
+        def write(self, q6):
+            super().write(q6)
+            self.q = self.q - np.r_[0, 0, 0, 2.0, 0, 0]
+
+    e_plain = am.PoseMover({"watch_pose": W}, cfg, bus=Sag(rest), limits=lim, **nosleep).move_to_watch()
+    sb = Sag(rest)
+    md = am.PoseMover({"watch_pose": W}, dict(cfg, watch_droop_deg={"wrist_flex": 2.0}), bus=sb, limits=lim, **nosleep)
+    e_droop = md.move_to_watch()
+    check(abs(e_plain - 2.0) < 1e-6 and e_droop < 1e-6 and abs(sb.writes[-1][wf] - (W[wf] + 2.0)) < 1e-9
+          and md.log[-1]["droop_deg"] == {"wrist_flex": 2.0},
+          f"watch_droop_deg {{wrist_flex: 2}}: goal {sb.writes[-1][wf]:.1f} (pose {W[wf]:.0f}); settle error vs the "
+          f"POSE {e_droop:.2f} deg (without droop {e_plain:.2f})")
+    for name, q0, c2 in (("joint delta >= 75 deg", W + np.r_[0, 80.0, 0, 0, 0, 0], cfg),
+                         ("live pose outside the calibrated range", W + np.r_[150.0, 0, 0, 0, 0, 0], cfg),
+                         ("droop > 5 deg", rest, dict(cfg, watch_droop_deg={"wrist_flex": 9.0}))):
+        b = MockBus(q0)
+        try:
+            am.PoseMover({"watch_pose": W}, c2, bus=b, limits=lim, **nosleep).move_to_watch()
+            check(False, f"{name} accepted")
+        except am.SafetyError as e:
+            check(not b.writes, f"{name}: refused with zero writes ({e})")
+    ib = MockBus(rest, interrupt_after=30)
+    m3 = am.PoseMover({"watch_pose": W}, cfg, bus=ib, limits=lim, **nosleep)
+    try:
+        m3.move_to_watch()
+        check(False, "Ctrl-C swallowed")
+    except KeyboardInterrupt:
+        check(np.allclose(ib.writes[-1], ib.writes[-2]) and len(ib.writes) == 31,
+              "Ctrl-C mid-move: present pose commanded (hold), KeyboardInterrupt re-raised")
+    b = MockBus(W)
+    mv = am.PoseMover({"watch_pose": W, "verify_pose": None}, cfg, bus=b, limits=lim, **nosleep)
+    try:
+        mv.move_to("verify_pose", "watch_pose")
+        check(False, "move to an unset verify_pose accepted")
+    except am.SafetyError as e:
+        check(not b.writes, f"verify_pose unset: watch moves allowed, Tier-2 move refused with zero writes ({e})")
+
+
+# --------------------------------------------------------------------------- 29. drift estimator: consensus + clamp + zero ref
+def _corner_table_subpix(reg, table):
+    """A GridRegistration._subpix stand-in: each requested point (M . ref[k]) comes back as ref[k] + table[k] (k found
+    by nearest reference corner), i.e. a controlled cornerSubPix outcome per corner."""
+    def sub(g, pts, win):
+        pts = np.asarray(pts, np.float32).reshape(-1, 2)
+        k = np.linalg.norm(reg._apply(reg.M, reg.ref)[None] - pts[:, None], axis=2).argmin(1)
+        return np.stack([reg.ref[i] + table.get(int(i), np.zeros(2, np.float32)) for i in k]).astype(np.float32)
+    return sub
+
+
+def test_drift_consensus_clamp():
+    print("29. drift estimator: consensus (>= 18 corners and >= 60 %), <= 2.5 px per read, calibration zero reference",
+          flush=True)
+    import contextlib
+    import io
+    import tempfile
+    from board_projector import GridRegistration, REGISTRATION, inner_corners_fr
+    from game_state_tracker import free_corners, register_frame, ParallaxModel
+    sc = _rig_scene()
+    proj, rig = sc.proj, sc.rig
+    rng = np.random.default_rng(29)
+    start = chess.Board()
+    fs = rig.render(start, rng)
+    gs = cv2.cvtColor(fs, cv2.COLOR_BGR2GRAY)
+    idx = np.array(sorted(free_corners(start, ParallaxModel.from_projector(proj))), int)
+    check(len(idx) >= 26 and REGISTRATION["min_inliers"] == 18 and REGISTRATION["min_inlier_frac"] == 0.60
+          and REGISTRATION["max_step_px"] == 2.5,
+          f"start position: {len(idx)} clear corners; gate >= {REGISTRATION['min_inliers']} corners and >= "
+          f"{REGISTRATION['min_inlier_frac']:.0%}, <= {REGISTRATION['max_step_px']} px per read")
+    # a. the field false lock: 13 of 30 clear corners agree on dy -6.8 px (pieces pulling corners), the rest scatter
+    sel = idx[:30]
+    r2 = np.random.default_rng(7)
+    perm = r2.permutation(30)
+    lock, low, high = perm[:13], perm[13:22], perm[22:]
+    disp = np.zeros((30, 2), np.float32)
+    disp[lock] = np.float32([0.0, -6.8]) + r2.normal(0, 0.12, (13, 2))
+    disp[low] = np.c_[r2.uniform(-4, 4, 9), r2.uniform(-14, -9.5, 9)]
+    disp[high] = np.c_[r2.uniform(-4, 4, 8), r2.uniform(-3, 3, 8)]
+    table = {int(k): d for k, d in zip(sel, disp)}
+    reg = GridRegistration(proj)
+    reg._subpix = _corner_table_subpix(reg, table)
+    reads = [reg.estimate(gs, sel) for _ in range(3)]
+    out = reg.stabilise(fs)
+    r0 = reads[0]
+    check(not any(r["ok"] for r in reads) and r0["n"] == 13 and r0["n_clear"] == 30 and "weak consensus" in r0["reason"]
+          and abs(r0["candidate"][1] + 6.8) < 0.3 and np.allclose(reg.shift_px(), 0) and out is fs,
+          f"13 of 30 clear corners locked on dy {r0['candidate'][1]:+.2f} px: rejected on 3 reads ({r0['reason'][:72]}...); "
+          f"drift stays (0, 0), the frame is not warped")
+    old = GridRegistration(proj, cfg={"min_inliers": 6, "min_inlier_frac": 0.0, "max_step_px": 99.0})
+    old._subpix = _corner_table_subpix(old, table)
+    ro = old.estimate(gs, sel)
+    check(ro["ok"] and abs(ro["dy"] + 6.8) < 0.3,
+          f"control: the same read with the old gate (>= 6 corners, no fraction, no step limit) applies dy "
+          f"{ro['dy']:+.2f} px (h1 / h2 shifted off their squares)")
+    spread = np.c_[r2.uniform(-4, 4, 12), r2.uniform(-3, 3, 12)].astype(np.float32)
+    t18 = {int(k): (np.float32([0.0, -6.8]) if i < 18 else spread[i - 18]) for i, k in enumerate(sel)}
+    reg = GridRegistration(proj)
+    reg._subpix = _corner_table_subpix(reg, t18)
+    r18 = reg.estimate(gs, sel)
+    check(not r18["ok"] and r18.get("jump") and r18["n"] >= 18 and np.allclose(reg.shift_px(), 0),
+          f"18 of 30 agreeing on dy -6.8 (passes consensus): ignored by the step clamp ({r18['reason']})")
+    # b. a real whole-board jump (all corners agree) is never applied by a read: reported once, rearm() accepts it
+    reg = GridRegistration(proj)
+    base_r = reg.estimate(gs, idx)
+    gj = cv2.cvtColor(_warp(fs, _T(0.0, -4.0)), cv2.COLOR_BGR2GRAY)
+    jr = [reg.estimate(gj, idx) for _ in range(3)]
+    stay = reg.shift_px()
+    reg.rearm()
+    ra = reg.estimate(gj, idx)
+    check(base_r["ok"] and not any(r["ok"] for r in jr) and all(r.get("jump") and r["n"] >= 18 for r in jr)
+          and jr[2].get("jump_persistent") and np.allclose(stay, 0, atol=0.1) and ra["ok"] and abs(ra["dy"] + 4.0) < 0.1,
+          f"whole board 4 px off in one read ({jr[0]['n']}/{jr[0]['n_clear']} corners agree): ignored x3, persistent on "
+          f"the 3rd, drift stays ({stay[0]:+.2f}, {stay[1]:+.2f}); after rearm() (deliberate move) dy {ra['dy']:+.2f}")
+    shifts = {}
+    for dy in (-4.0, -6.8):
+        tr = GameStateTracker(sc.clfs["3d_column"], proj, save_frames=False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.evaluate(fs, 0.0)
+            evj = [tr.evaluate(_warp(fs, _T(0.0, dy)), 1.0 + k) for k in range(4)]
+        shifts[dy] = (tr.reg.shift_px(), [h for h in tr.history if h["event"] == "registration_jump"],
+                      [e.get("registration") or {} for e in evj])
+    s4, nj4, rg4 = shifts[-4.0]
+    s68 = shifts[-6.8][0]
+    check(len(nj4) == 1 and all(not r.get("ok") for r in rg4) and np.allclose(s4, 0, atol=0.1)
+          and np.allclose(s68, 0, atol=0.1),
+          f"tracker, board image 4 px off on 4 reads: never applied (drift ({s4[0]:+.2f}, {s4[1]:+.2f})), one "
+          f"registration_jump note; 6.8 px off (beyond the {GridRegistration(proj).win} px cornerSubPix window, "
+          f"the corners do not lock): never applied either (drift ({s68[0]:+.2f}, {s68[1]:+.2f}))")
+    # c. gradual creep 0.5 -> 5.5 px from (0, 0): every read applied, tracked to <= 0.2 px (single-pass reads of a
+    #    resampled render measure 0.05-0.13 px; the classifier tolerates ~1 px)
+    for name, steps in (("0.5 px steps", np.arange(0.5, 5.51, 0.5)), ("2 px steps", [0.5, 2.5, 4.5, 5.5])):
+        reg = GridRegistration(proj)
+        errs, oks = [], []
+        for dx in steps:
+            M = _T(float(dx), -0.2 * float(dx))
+            r = reg.estimate(cv2.cvtColor(_warp(fs, M), cv2.COLOR_BGR2GRAY), idx)
+            oks.append(r["ok"])
+            errs.append(float(np.linalg.norm(reg.shift_px() - np.array([dx, -0.2 * dx]))))
+        check(all(oks) and max(errs) <= 0.2,
+              f"creep 0.5 -> 5.5 px in {name}: {sum(oks)}/{len(oks)} reads applied, max error {max(errs):.3f} px "
+              f"(final ({reg.shift_px()[0]:+.2f}, {reg.shift_px()[1]:+.2f}))")
+    rb = reg.estimate(cv2.cvtColor(_warp(fs, _T(8.1, -1.1)), cv2.COLOR_BGR2GRAY), idx)
+    check(not rb["ok"] and rb.get("jump") and abs(reg.shift_px()[0] - 5.5) < 0.1,
+          f"... then +2.6 px in one read: ignored ({rb['reason']})")
+    # d. zero reference: a projection 1.7 px off the printed corners (as the 4-corner click H of calib_20261210_153824)
+    d = proj.to_dict()
+    fy = float(proj.intr.K[1, 1])
+    d["H"] = (np.array([[1, 0, 0], [0, 1, 1.7 / fy], [0, 0, 1]]) @ np.array(d["H"], float)).tolist()
+    pb = BoardProjector.from_dict(d, size=RT, verbose=False)
+    true_px = proj._board_to_px(inner_corners_fr())
+    bias = np.median(pb._board_to_px(inner_corners_fr()) - true_px, 0)
+    empty = [rig.render(chess.Board(None), rng) for _ in range(4)]
+    startf = [rig.render(start, rng) for _ in range(4)]
+    with tempfile.TemporaryDirectory() as td:
+        for k, f in enumerate(empty):
+            cv2.imwrite(str(Path(td) / f"empty_{k:02d}.png"), f)
+        clf = SquareClassifier()
+        with contextlib.redirect_stdout(io.StringIO()):
+            clf.calibrate_empty(empty, pb, locked={}, source=td, feature_mode="3d_column")
+            clf.calibrate_start(startf, pb, strict=False)
+        ref = clf.registration_ref(RT)
+        rd = np.linalg.norm(ref - true_px, axis=1)  # vs the analytic corners: the renderer's pixel convention (~0.3 px)
+        rmed, rmax = float(np.median(rd)), float(rd.max())
+        _, rc = register_frame(pb, empty[0], chess.Board(None), ref=ref)
+        _, rp = register_frame(pb, empty[0], chess.Board(None))                # pb carries no reference: projection
+        p_live = clf.projector(size=RT)
+        _, rl = register_frame(p_live, rig.render(start, rng), start)
+        st = clf.base["registration"].get("start") or []
+        check(abs(bias[1] - 1.7) < 0.3 and clf.base["registration"]["n"] == 49 and rmax <= 1.0
+              and rc["ok"] and abs(rc["dx"]) < 0.1 and abs(rc["dy"]) < 0.1 and rp["ok"] and abs(rp["dy"] + bias[1]) < 0.2
+              and rl["ok"] and rl["ref"] == "calibration" and abs(rl["dx"]) < 0.1 and abs(rl["dy"]) < 0.1
+              and len(st) == 4 and all(e["ok"] and abs(e["dx"]) < 0.1 and abs(e["dy"]) < 0.1 for e in st),
+              f"projection off the printed corners by ({bias[0]:+.2f}, {bias[1]:+.2f}) px: --calibrate-empty measured "
+              f"{clf.base['registration']['n']}/49 corners ({clf.base['registration']['method']}; median {rmed:.2f} / "
+              f"max {rmax:.2f} px from the analytic corners); calibration frame vs that reference ({rc['dx']:+.2f}, {rc['dy']:+.2f}) [vs the projection: "
+              f"({rp['dx']:+.2f}, {rp['dy']:+.2f}) of fake drift]; --test / tracker start ({rl['dx']:+.2f}, "
+              f"{rl['dy']:+.2f}); 4 start frames logged at ~0")
+        base2 = {k: v for k, v in clf.base.items() if k != "registration"}
+        clf2 = SquareClassifier(base2, clf.arr)
+        with contextlib.redirect_stdout(io.StringIO()) as note:
+            ref2 = clf2.registration_ref(RT)
+        check(ref2 is not None and float(np.abs(ref2 - ref).max()) < 0.05 and "no stored drift reference" in note.getvalue(),
+              f"baseline without a stored reference: measured from its saved empty frames (max diff "
+              f"{float(np.abs(ref2 - ref).max()) if ref2 is not None else float('nan'):.3f} px, in memory)")
+
+
 def upstream_status() -> str:
     import subprocess
     return subprocess.run(["git", "-C", str(ROOT / "upstream" / "so101-chess"), "status", "--porcelain"],
@@ -1796,6 +2528,13 @@ if __name__ == "__main__":
     test_3d_geometry()
     test_option_a_column()
     test_option_c_tracker()
+    test_takeback()
+    test_registration()
+    test_rank1_same_rank()
+    test_column_edge_veto()
+    test_torque_hold()
+    test_move_to_watch()
+    test_drift_consensus_clamp()
     print("6. upstream/so101-chess untouched", flush=True)
     check(upstream_status() == up0, f"git status unchanged ({upstream_status().strip() or 'clean'})")
     print("ALL PHASE 3 VISION TESTS PASSED")

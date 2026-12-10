@@ -12,7 +12,7 @@ Run this after cloning or whenever Tanush updates motor/board calibrations:
 
 What this updates:
 - Follower Motor Limits (~/.cache/huggingface/lerobot/calibration/...): installs verified range_min, range_max, and homing_offset values (0-4095 ticks) so no joint exceeds its mechanical stop. Automatically backs up your previous calibration with a timestamp.
-- Vision & Board Configs (custom/config/): camera.yaml, hand_eye.json, board_poses.json, empty_board_baseline.json.
+- Vision & Board Configs (custom/config/, via git pull): camera.yaml, board.yaml, poses.yaml, hand_eye.json, board_poses.json, empty_board_baseline.json + empty_board_baseline.npz (the 3d_column classifier needs both). Runtime output (custom/vision/output/, events.jsonl) is git-ignored and not shared.
 
 ## 2. Local Machine Setup (Do Not Commit .env)
 

@@ -57,7 +57,8 @@ POSES_HEADER = """# Arm poses for board vision (custom/vision). Joint order: sho
 # verify_pose happens ONLY in game_state_tracker.py --allow-motion after a typed MOVE confirmation (arm_motion.py).
 """
 DEFAULT_MOTION = {"max_speed_dps": 30.0, "settle_s": 0.8, "tol_deg": 1.0, "return_tol_deg": 1.0,
-                  "max_joint_delta_deg": 75.0}
+                  "max_joint_delta_deg": 75.0,
+                  "watch_droop_deg": {}}   # {joint: deg} added to the watch_pose GOAL (gravity sag under torque, <= 5)
 
 
 def load_poses() -> dict:
@@ -147,21 +148,28 @@ def load_watch_pose() -> dict:
     return load_pose("watch_pose")
 
 
-def read_joints_readonly() -> np.ndarray:
-    """One read-only follower read (same path as Phase 2C; no torque change, no motion)."""
+def read_joints_readonly(keep_torque: bool = True) -> np.ndarray:
+    """One read-only follower read (same path as Phase 2C; no motion). keep_torque=True (default): torque is left
+    exactly as it was -- a held arm stays held; False disables it on the way out (only behind --release-torque)."""
     import board_calibration  # custom/calibration (on sys.path)
-    return board_calibration.read_follower_joints()
+    return board_calibration.read_follower_joints(keep_torque=keep_torque)
 
 
-def get_joints(no_serial: bool = False, pose: str = "watch_pose") -> tuple[np.ndarray, str]:
+def release_follower_torque():
+    """Opt-in only (--release-torque): disable follower torque. The arm goes limp: support it first."""
+    import board_calibration  # custom/calibration (on sys.path)
+    board_calibration.release_follower_torque()
+
+
+def get_joints(no_serial: bool = False, pose: str = "watch_pose", keep_torque: bool = True) -> tuple[np.ndarray, str]:
     """Joints read ONCE at startup (the arm is posed with torque on and the port is free); falls back to the saved
-    pose in poses.yaml. Returns (q6, source)."""
+    pose in poses.yaml. The read never changes torque unless keep_torque=False. Returns (q6, source)."""
     saved = load_pose(pose, required=no_serial)
     ref = None if saved is None else np.asarray(saved["joints"], float)
     if no_serial:
         return ref, f"poses.yaml:{pose}"
     try:
-        q = read_joints_readonly()
+        q = read_joints_readonly(keep_torque=keep_torque)
     except Exception as e:  # port busy / unplugged
         if ref is None:
             raise SystemExit(f"joint read failed ({type(e).__name__}: {e}) and no saved '{pose}' in poses.yaml")

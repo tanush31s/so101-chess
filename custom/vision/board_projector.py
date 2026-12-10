@@ -21,6 +21,8 @@ Projection modes
   H is only used while the joints stay within 0.3 deg of the pose it was measured at.
   3D (board_to_pixel(x, y, z_mm), camera_in_board()): points ABOVE the sheet (piece bodies). Refined: metric plane pose
   from the planar decomposition of H with the nominal square size (no FK error at z = 0); else FK.
+  Live drift (GridRegistration): the wrist camera creeps a few px during a game; the unoccupied inner corners measure
+  the image drift (translation / affine) and the frame is warped back onto the calibration pixel grid.
 
 CLI (no motion; one read-only joint read unless --no-serial):
   python custom/vision/board_projector.py --live [--refine | --click-refine] [--res 1920x1080] [--no-serial]
@@ -183,11 +185,22 @@ class BoardProjector:
     def h_valid(self) -> bool:
         if self.H is None or getattr(self, "invalid_reason", None):
             return False
-        ok = self.H_q6 is None or np.abs(self.q6[:5] - self.H_q6[:5]).max() <= H_JOINT_TOL_DEG
+        tol = float(getattr(self, "h_tol_deg", H_JOINT_TOL_DEG))
+        ok = self.H_q6 is None or self.h_joint_dev() <= tol
         if not ok and not self._warned_stale:
-            print("WARNING: joints differ from the refined pose by > 0.3 deg: using FK projection", flush=True)
+            print(f"WARNING: joints differ from the refined pose by > {tol:g} deg: using FK projection", flush=True)
             self._warned_stale = True
         return ok
+
+    def h_joint_dev(self) -> float:
+        """Max |joint - H_q6| over the 5 arm joints (0 without a refined pose)."""
+        return 0.0 if self.H_q6 is None else float(np.abs(np.asarray(self.q6)[:5] - self.H_q6[:5]).max())
+
+    def set_h_tol(self, tol_deg: float):
+        """Joint tolerance for using the refined H (default 0.3 deg). Widened by the tracker only when live drift
+        registration confirms the refined grid still fits the image after the joints crept (see GridRegistration)."""
+        self.h_tol_deg = float(tol_deg)
+        self._maps, self._warned_stale = {}, False
 
     def fk_board_to_px(self, fr) -> np.ndarray:
         fr = np.asarray(fr, float).reshape(-1, 2)
@@ -420,6 +433,272 @@ class BoardProjector:
         cv2.putText(vis, f"projection: {mode}", (12, int(30 * fs) + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8 * fs + 0.2,
                     col, 2, cv2.LINE_AA)
         return vis
+
+
+# --------------------------------------------------------------------------- live drift registration
+# The wrist camera creeps while the arm holds the watch pose: game_20261210_141147 drifted +0.8 -> +5.8 px over one game
+# (~0.5 deg of joint creep; the paper edge, table and floor all moved together). Everything calibrated at the watch pose
+# (refined H, rectification maps, the 3D column pixels, the empty-board baseline) then slides off the pieces. A camera
+# that moves by a fraction of a degree moves the image by a near-affine map, so the frame is warped back onto the
+# calibration pixel grid instead of re-deriving any of those.
+#
+# Drift is measured against the corner pixels MEASURED in the calibration's own empty-board frames
+# (SquareClassifier.registration_ref, stored by --calibrate-empty), so an unmoved camera reads (0, 0). The H / FK
+# projection of the corners is only a fallback: a 4-corner-click H sits up to ~2 px off the printed X-junctions
+# (calib_20261210_153824: +1.7 px in y) and an FK-only projection ~23 px off, which read as fake drift.
+# Pieces on the board pull cornerSubPix off the X-junctions next to them, and such a false lock is persistent (the
+# pieces do not move): `--test` at the start position locked dy -6.9 px on 13 of 30 clear corners and shifted h1/h2
+# off their squares. So an update needs strong consensus AND may move the drift by at most max_step_px per read.
+REGISTRATION = {
+    "win_px": 6.0,           # cornerSubPix half window at 1280 px width (scaled with the frame width)
+    "rearm_win_px": 12.0,    # after a deliberate arm move (rearm): wider capture range, then refined with win_px
+    "inlier_px": 1.5,        # a corner is an inlier within this of the median displacement
+    "min_inliers": 18,       # an update needs >= this many agreeing corners ...
+    "min_inlier_frac": 0.60,  # ... and >= this fraction of the clear corners measured; else the previous drift is kept
+    "affine_min": 8,         # >= this many inliers spanning >= 3 files and >= 3 ranks -> affine, else translation
+    "affine_max_dev": 0.03,  # |A - I| bound for the affine part (rotation / scale of a creeping camera are tiny)
+    "affine_gain_px": 0.15,  # ... and used only if it lowers the rms by >= this vs translation (no fitted noise)
+    "max_step_px": 2.5,      # an update moves the drift by at most this per read (from (0, 0) at the first read):
+    #                          creep (0.5 -> 5.7 px over a game) is tracked, a sudden multi-px lock is ignored
+    "jump_report_n": 3,      # the same ignored jump on this many consecutive reads is reported (never applied)
+    "deadband_px": 0.25,     # stabilise() leaves the frame untouched below this displacement (no resampling blur)
+    "warn_px": 3.0,          # tracker warns once above this
+    "max_px": 15.0,          # beyond this the estimate is not applied ('lost': recalibrate)
+}
+
+
+def inner_corners_fr() -> np.ndarray:
+    """The 49 inner grid corners (f + 0.5, r + 0.5), f 0..6, r 1..7; index k = (r - 1) * 7 + f."""
+    return np.array([(f + 0.5, r + 0.5) for r in range(1, 8) for f in range(7)], float)
+
+
+def corner_squares(k: int) -> tuple:
+    """python-chess indices of the 4 squares around inner corner k."""
+    r, f = divmod(int(k), 7)
+    return r * 8 + f, r * 8 + f + 1, (r + 1) * 8 + f, (r + 1) * 8 + f + 1
+
+
+REF_MIN_CORNERS = 40        # a calibration reference needs this many of the 49 inner corners measured
+
+
+def measure_grid_reference(frames, projector) -> dict:
+    """Zero reference of the drift: the pixels of the 49 inner corners in the calibration's EMPTY-board frames
+    (median frame). 1) the 7x7 chessboard detector, ordered by the best of its 8 grid symmetries against the
+    projection (independent of how far the projection is off); 2) else cornerSubPix from the projected corners, kept
+    where three start points converge to the same pixel (< 0.3 px) within 0.35 square. Nothing is applied here.
+    -> {"px": 49 x [x, y] | None, "n", "method", "size", "vs_projection_px": {median, max}} ('px' all None if < 40)."""
+    frames = frames if isinstance(frames, (list, tuple)) else [frames]
+    med = np.median(np.stack([np.asarray(f) for f in frames]), 0).astype(np.uint8)
+    gray = cv2.cvtColor(med, cv2.COLOR_BGR2GRAY) if med.ndim == 3 else med
+    h, w = gray.shape[:2]
+    pred = projector._board_to_px(inner_corners_fr()).astype(np.float32)
+    sq = float(np.median(np.linalg.norm(np.diff(pred.reshape(7, 7, 2), axis=1), axis=2)))
+    px, ok, method = None, np.zeros(49, bool), "none"
+    try:
+        c = common.detect_board(gray, (7, 7))
+    except Exception:
+        c = None
+    if c is not None and len(c) == 49:
+        best = None
+        for perm in common.grid_orderings((7, 7)):
+            perm = np.asarray(perm).ravel()
+            d = c[perm] - pred
+            s = float(np.linalg.norm(d - np.median(d, 0), axis=1).max())
+            if best is None or s < best[0]:
+                best = (s, perm)
+        if best[0] < 0.25 * sq:
+            px, ok, method = c[best[1]].astype(np.float32), np.ones(49, bool), "detect_7x7"
+    if px is None:
+        win = max(3, int(round(0.15 * sq)))
+        inside = (pred[:, 0] > win + 4) & (pred[:, 0] < w - win - 5) & (pred[:, 1] > win + 4) & (pred[:, 1] < h - win - 5)
+        crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_COUNT, 60, 0.005)
+        runs = []
+        for off in ((0.0, 0.0), (2.5, 2.5), (-2.5, 2.5)):
+            o = pred.copy()
+            if inside.any():
+                p = (pred[inside] + np.float32(off)).reshape(-1, 1, 2).copy()
+                o[inside] = cv2.cornerSubPix(gray, p, (win, win), (-1, -1), crit).reshape(-1, 2)
+            runs.append(o)
+        ok = inside & (np.linalg.norm(runs[0] - pred, axis=1) < 0.35 * sq)
+        for r in runs[1:]:
+            ok &= np.linalg.norm(runs[0] - r, axis=1) < 0.3
+        px, method = runs[0], f"subpix_converged(win {win})"
+    n = int(ok.sum())
+    d = (px - pred)[ok]
+    out = {"n": n, "method": method, "size": [int(w), int(h)],
+           "vs_projection_px": ({"median": np.round(np.median(d, 0), 2).tolist(),
+                                 "max": round(float(np.linalg.norm(d, axis=1).max()), 2)} if n else None)}
+    out["px"] = ([[round(float(x), 3), round(float(y), 3)] if k else None for (x, y), k in zip(px, ok)]
+                 if n >= REF_MIN_CORNERS else [None] * 49)
+    return out
+
+
+def reference_array(reg_ref: dict | None, size=None):
+    """(49, 2) float32 corner pixels (NaN = not measured) from a measure_grid_reference() dict, scaled to `size`;
+    None if there is no usable reference."""
+    if not reg_ref or sum(p is not None for p in reg_ref.get("px") or []) < REF_MIN_CORNERS:
+        return None
+    a = np.array([[np.nan, np.nan] if p is None else p for p in reg_ref["px"]], np.float32)
+    if size is not None and reg_ref.get("size") and int(size[0]) != int(reg_ref["size"][0]):
+        a = a * np.float32(float(size[0]) / float(reg_ref["size"][0]))
+    return a
+
+
+class GridRegistration:
+    """Image drift of the board since calibration, measured on the X-junctions of inner corners the caller knows to
+    be clear (all 4 squares empty, nothing overhanging them).
+
+    estimate(gray, idx) -> M (2x3): calibration pixel -> current pixel; translation, or an affine fit when >= 8
+    corners spread over >= 3 files and ranks. stabilise(frame) warps the current frame back onto the calibration pixel
+    grid, so the projector, rectification maps, column pixels and baselines are used unchanged. Pure (no camera).
+
+    ref: (49, 2) corner pixels measured in the calibration frames (NaN = not measured), e.g.
+    SquareClassifier.registration_ref(size); default: projector.registration_ref if set, else the projection of the
+    corners (exact for a synthetic render, biased for a clicked / FK projection: ref_source 'projection')."""
+
+    def __init__(self, projector, cfg: dict | None = None, ref=None):
+        self.cfg = {**REGISTRATION, **(cfg or {})}
+        proj_ref = projector._board_to_px(inner_corners_fr()).astype(np.float32)      # (49, 2) projected corners
+        if ref is None:
+            ref = getattr(projector, "registration_ref", None)
+        if ref is not None:
+            ref = np.asarray(ref, np.float32).reshape(49, 2)
+            self.ref_ok = np.isfinite(ref).all(1)
+            self.ref = np.where(self.ref_ok[:, None], ref, proj_ref).astype(np.float32)
+            self.ref_source = "calibration"
+        else:
+            self.ref, self.ref_ok, self.ref_source = proj_ref, np.ones(49, bool), "projection"
+        self.size = tuple(int(v) for v in projector.size)
+        k = self.size[0] / 1280.0
+        self.win = max(3, int(round(self.cfg["win_px"] * k)))
+        self.rearm_win = max(self.win, int(round(self.cfg["rearm_win_px"] * k)))
+        self.centre = self.ref.mean(0)
+        self.reset()
+
+    def reset(self):
+        """Back to the calibration reference: drift (0, 0)."""
+        self.M = np.float32([[1, 0, 0], [0, 1, 0]])
+        self.have = False
+        self.lost = False
+        self._pending = None            # (shift, count) of an ignored jump: reported after jump_report_n agreeing reads
+        self._rearm = False             # next estimate: wide window, step up to max_px (the arm was moved on purpose)
+        self.last: dict = {"ok": False, "dx": 0.0, "dy": 0.0, "model": None, "n": 0, "reason": "no estimate yet"}
+
+    def rearm(self):
+        """The arm moved away and back on purpose (Tier 2, move_to_watch, joints re-validated off the calibrated pose):
+        the next accepted read may move the drift by up to max_px (wide window), with the same consensus gate. Every
+        other read moves it by at most max_step_px."""
+        self._rearm, self._pending = True, None
+
+    @staticmethod
+    def _apply(M, pts) -> np.ndarray:
+        return cv2.transform(np.asarray(pts, np.float32).reshape(-1, 1, 2), np.asarray(M, np.float32)).reshape(-1, 2)
+
+    def shift_px(self, M=None) -> np.ndarray:
+        """Displacement of the board centre under M (default: the current estimate)."""
+        return self._apply(self.M if M is None else M, self.centre[None])[0] - self.centre
+
+    def _subpix(self, g, pts, win):
+        crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_COUNT, 40, 0.01)
+        return cv2.cornerSubPix(g, pts.reshape(-1, 1, 2).astype(np.float32).copy(), (win, win), (-1, -1),
+                                crit).reshape(-1, 2)
+
+    def estimate(self, gray, idx) -> dict:
+        """Update the estimate from the corners `idx` (indices into inner_corners_fr). An update needs >= min_inliers
+        corners agreeing within inlier_px AND >= min_inlier_frac of the clear corners measured, and may move the drift
+        by at most max_step_px (max_px after rearm()). Anything else keeps the previous accepted drift (ok False,
+        reason set; jump / jump_px / jump_persistent for an ignored step). Returns the summary dict (also .last)."""
+        c = self.cfg
+        g = gray if gray.ndim == 2 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+        idx = np.array(sorted({int(i) for i in idx if self.ref_ok[int(i)]}), int)
+        rearm = self._rearm
+        need = int(c["min_inliers"])
+        out = {"ok": False, "n_clear": int(len(idx)), "n": 0, "model": None, "ref": self.ref_source}
+
+        def hold(reason, **kw):
+            d = self.shift_px()
+            self.last = {**out, **kw, "ok": False, "reason": reason, "dx": round(float(d[0]), 2),
+                         "dy": round(float(d[1]), 2), "held": self.have}
+            return self.last
+
+        if len(idx) < need:
+            return hold(f"{len(idx)} clear corners (< {need})")
+        h, w = g.shape[:2]
+        win = self.rearm_win if rearm else self.win
+        pred = self._apply(self.M, self.ref[idx])
+        inside = ((pred[:, 0] > win + 2) & (pred[:, 0] < w - win - 3) & (pred[:, 1] > win + 2)
+                  & (pred[:, 1] < h - win - 3))
+        idx, pred = idx[inside], pred[inside]
+        out["n_clear"] = int(len(idx))
+        if len(idx) < need:
+            return hold(f"{len(idx)} clear corners inside the frame (< {need})")
+        found = self._subpix(g, pred, win)
+        if rearm:                                   # second pass with the normal window around the coarse estimate
+            med = np.median(found - self.ref[idx], 0)
+            found = self._subpix(g, self.ref[idx] + med, self.win)
+        src = self.ref[idx]
+        disp = found - src
+        med = np.median(disp, 0)
+        inl = np.linalg.norm(disp - med, axis=1) < c["inlier_px"]
+        n_in, frac = int(inl.sum()), float(inl.mean())
+        if n_in < need or frac < c["min_inlier_frac"]:
+            return hold(f"weak consensus: {n_in} of {len(idx)} clear corners agree on ({med[0]:+.1f}, {med[1]:+.1f}) px "
+                        f"(needs >= {need} and >= {c['min_inlier_frac']:.0%}): previous drift kept", n=n_in,
+                        candidate=[round(float(med[0]), 2), round(float(med[1]), 2)])
+        s, d = src[inl], found[inl]
+        t = (d - s).mean(0)
+        M = np.float32([[1, 0, t[0]], [0, 1, t[1]]])
+        model = "translation"
+        rms = float(np.sqrt(((self._apply(M, s) - d) ** 2).sum(1).mean()))
+        fr = inner_corners_fr()[idx[inl]]
+        if inl.sum() >= c["affine_min"] and len(np.unique(fr[:, 0])) >= 3 and len(np.unique(fr[:, 1])) >= 3:
+            A, mask = cv2.estimateAffine2D(s, d, method=cv2.RANSAC, ransacReprojThreshold=1.0)
+            if (A is not None and int(mask.sum()) >= c["affine_min"]
+                    and float(np.abs(A[:, :2] - np.eye(2)).max()) <= c["affine_max_dev"]):
+                A = A.astype(np.float32)
+                rms_a = float(np.sqrt(((self._apply(A, s) - d) ** 2).sum(1).mean()))
+                if rms - rms_a >= c["affine_gain_px"]:
+                    M, model, rms = A, "affine", rms_a
+        new, old = self.shift_px(M), self.shift_px()
+        out.update(n=n_in, model=model, rms=round(rms, 3))
+        step = float(np.linalg.norm(new - old))
+        limit = float(c["max_px"] if rearm else c["max_step_px"])
+        if step > limit:            # never applied: a real step needs rearm() (deliberate move) or recalibration
+            p = self._pending
+            n_agree = p[1] + 1 if p is not None and np.linalg.norm(new - p[0]) <= c["inlier_px"] else 1
+            self._pending = (new, n_agree)
+            return hold(f"jump {step:.1f} px > {limit:g} px in one read (to ({new[0]:+.1f}, {new[1]:+.1f})): ignored",
+                        jump=True, jump_px=round(step, 2), jump_reads=n_agree,
+                        jump_persistent=n_agree >= int(c["jump_report_n"]),
+                        candidate=[round(float(new[0]), 2), round(float(new[1]), 2)])
+        self._pending = None
+        if float(np.linalg.norm(new)) > c["max_px"]:
+            self.lost = True
+            return hold(f"drift {np.linalg.norm(new):.1f} px > {c['max_px']}: camera moved, recalibrate", lost=True)
+        self.M, self.have, self.lost, self._rearm = M, True, False, False
+        self.last = {**out, "ok": True, "reason": None, "dx": round(float(new[0]), 2), "dy": round(float(new[1]), 2)}
+        return self.last
+
+    def stabilise(self, frame) -> np.ndarray:
+        """The frame resampled onto the calibration pixel grid; the frame itself when the estimate moves no pixel by
+        deadband_px or more (no resampling blur at ~zero drift)."""
+        if not self.have:
+            return frame
+        h, w = frame.shape[:2]
+        box = np.float32([[0, 0], [w - 1, 0], [0, h - 1], [w - 1, h - 1]])
+        if float(np.linalg.norm(self._apply(self.M, box) - box, axis=1).max()) < self.cfg["deadband_px"]:
+            return frame
+        return cv2.warpAffine(frame, self.M, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                              borderMode=cv2.BORDER_REPLICATE)
+
+    def summary(self) -> dict:
+        d = self.shift_px()
+        out = {"dx": round(float(d[0]), 2), "dy": round(float(d[1]), 2), "model": self.last.get("model"),
+               "n": self.last.get("n", 0), "n_clear": self.last.get("n_clear", 0), "ok": bool(self.last.get("ok")),
+               "lost": self.lost, "ref": self.ref_source}
+        if not out["ok"]:
+            out["reason"] = self.last.get("reason")
+        return out
 
 
 # --------------------------------------------------------------------------- CLI

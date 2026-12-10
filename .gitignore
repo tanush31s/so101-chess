@@ -2,6 +2,8 @@
 
 # Local secrets & machine-specific overrides
 .env
+custom/config/.env
+!.env.example
 *.local.yaml
 
 # Local archives, datasets & model checkpoints
@@ -15,9 +17,16 @@ models/
 *.npz
 *.mp4
 
-# Python & OS caches
+# Active vision baselines ARE tracked (the 3d_column classifier needs the .npz next to its .json)
+!custom/config/empty_board_baseline.npz
+!custom/config/archive_toy24mm/*.npz
+
+# Python, test & OS caches / scratch files
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+*.tmp
+*.bak
 .venv/
 venv/
 .DS_Store
@@ -25,3 +34,7 @@ venv/
 # Raw Phase 2 calibration image captures & auto-generated MuJoCo scene XMLs
 custom/calibration/output/
 custom/sim/
+
+# Phase 3 vision runtime output: calib_*/classify_*/game_*/projector_* frames, debug JPGs, event logs
+custom/vision/output/
+**/events.jsonl

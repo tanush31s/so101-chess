@@ -28,21 +28,51 @@ import sim_overrides  # noqa: E402
 BOARD_POSES_JSON = common.CONFIG / "board_poses.json"
 
 
-def read_follower_joints() -> np.ndarray:
-    """Read current 6-DOF follower joint positions (deg / %) without enabling torque."""
+def _follower_bus():
     from lerobot.robots.so_follower import SOFollower, SOFollowerRobotConfig
     port = os.environ["SO101_FOLLOWER_PORT"]
     fid = os.environ.get("SO101_FOLLOWER_ID", "follower_arm_1")
-    robot = SOFollower(SOFollowerRobotConfig(port=port, id=fid, use_degrees=True))
-    robot.bus.connect(handshake=False)
+    return SOFollower(SOFollowerRobotConfig(port=port, id=fid, use_degrees=True)).bus
+
+
+def _close_bus(bus, keep_torque: bool):
+    """Close the follower port. keep_torque=True never disables torque: LeRobot's disconnect() defaults to
+    disable_torque=True, so a disconnect() without that keyword is never called; the port is closed directly."""
     try:
-        obs = robot.bus.sync_read("Present_Position")
+        bus.disconnect(disable_torque=not keep_torque)
+    except TypeError:                       # an older bus without the keyword
+        if not keep_torque:
+            bus.disconnect()
+            return
+        ph = getattr(bus, "port_handler", None)
+        if ph is not None and hasattr(ph, "closePort"):
+            ph.closePort()
+        else:
+            print("WARNING: could not close the follower port without disabling torque; it stays open until exit",
+                  flush=True)
+
+
+def read_follower_joints(keep_torque: bool = True) -> np.ndarray:
+    """Read current 6-DOF follower joint positions (deg / %). Read-only: torque is neither enabled nor disabled --
+    a held arm stays held (keep_torque=True, default). keep_torque=False disables torque on the way out
+    (--release-torque)."""
+    bus = _follower_bus()
+    bus.connect(handshake=False)
+    try:
+        obs = bus.sync_read("Present_Position")
         return np.array([float(obs[j]) for j in common.JOINTS], dtype=np.float64)
     finally:
-        try:
-            robot.bus.disconnect(disable_torque=False)
-        except TypeError:
-            robot.bus.disconnect()
+        _close_bus(bus, keep_torque)
+
+
+def release_follower_torque():
+    """Opt-in (--release-torque): disable torque on every follower motor. The arm goes limp and sags: support it."""
+    bus = _follower_bus()
+    bus.connect(handshake=False)
+    try:
+        bus.disable_torque()
+    finally:
+        _close_bus(bus, keep_torque=True)
 
 
 def board_centre_xy(scene, square_m: float) -> np.ndarray:
@@ -288,7 +318,19 @@ def main():
     ap.add_argument("--save-watch-pose", action="store_true",
                     help="Store the capture joints as custom/config/poses.yaml:watch_pose (only if the fit is accepted)")
     ap.add_argument("--force", action="store_true", help="Write board_poses.json even if the acceptance checks fail")
+    ap.add_argument("--release-torque", action="store_true",
+                    help="disable follower torque when done (default: torque is never touched; a held arm stays held)")
     args = ap.parse_args()
+    try:
+        _main(args)
+    finally:
+        if args.release_torque and not args.reclick:
+            input("--release-torque: support the arm, then press Enter to disable follower torque ")
+            release_follower_torque()
+            print("follower torque disabled", flush=True)
+
+
+def _main(args):
 
     bcfg = common.load_yaml("board.yaml")
     # NOMINAL square = board.yaml square_size_mm (30.0 mm printed sheet). board_poses.json stores it as
@@ -309,8 +351,8 @@ def main():
         q6 = np.array(meta["joints"], dtype=np.float64)
     else:
         out_dir = common.run_dir("board")
-        print("Reading follower arm joint angles (no torque enabled)...", flush=True)
-        q6 = read_follower_joints()
+        print("Reading follower arm joint angles (read-only; torque left as it is)...", flush=True)
+        q6 = read_follower_joints(keep_torque=True)
         print(f"Follower joints: {np.round(q6, 2).tolist()}", flush=True)
         cap = common.open_camera((1920, 1080), calibration=True)
         try:

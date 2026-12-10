@@ -61,11 +61,12 @@ DEFAULT_MOTION = {"max_speed_dps": 30.0, "settle_s": 0.8, "tol_deg": 1.0, "retur
                   "watch_droop_deg": {}}   # {joint: deg} added to the watch_pose GOAL (gravity sag under torque, <= 5)
 
 
-def load_poses() -> dict:
+def load_poses(path: Path | None = None) -> dict:
     import yaml
-    if not POSES_YAML.exists():
+    path = Path(path) if path else POSES_YAML
+    if not path.exists():
         return {}
-    return yaml.safe_load(POSES_YAML.read_text()) or {}
+    return yaml.safe_load(path.read_text()) or {}
 
 
 def load_pose(name: str = "watch_pose", required: bool = True) -> dict | None:
@@ -88,16 +89,21 @@ def load_pose(name: str = "watch_pose", required: bool = True) -> dict | None:
     return None
 
 
-def save_pose(name: str, q6, source: str) -> dict:
+def save_pose(name: str, q6, source: str, path: Path | None = None) -> dict:
+    """Store q6 as poses.yaml:name (default custom/config/poses.yaml; written atomically)."""
+    import os
     import yaml
-    doc = load_poses()
+    path = Path(path) if path else POSES_YAML
+    doc = load_poses(path)
     doc.setdefault("watch_pose", {"joints": None})
     doc.setdefault("verify_pose", {"joints": None})
     doc["motion"] = {**DEFAULT_MOTION, **(doc.get("motion") or {})}
     doc[name] = {"joints": [round(float(v), 3) for v in q6], "source": source,
                  "time": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    POSES_YAML.write_text(POSES_HEADER + yaml.safe_dump(doc, sort_keys=False, default_flow_style=None))
-    print(f"saved {name} = {doc[name]['joints']} -> {common.rel(POSES_YAML)}", flush=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(POSES_HEADER + yaml.safe_dump(doc, sort_keys=False, default_flow_style=None))
+    os.replace(tmp, path)
+    print(f"saved {name} = {doc[name]['joints']} -> {common.rel(path)}", flush=True)
     return doc[name]
 
 
@@ -375,6 +381,40 @@ def apply_vision_controls(cap, dev: str, locked: dict | None = None) -> dict:
           f"{rec.get('white_balance_temperature')} K, brightness {rec.get('brightness')}, contrast {rec.get('contrast')} "
           f"(auto brightness {target:.0f}; readback {'OK' if rec['verified'] else 'MISMATCH'})", flush=True)
     return rec
+
+
+def update_vision_controls(values: dict, path: Path | None = None) -> Path:
+    """Set keys of camera.yaml's `vision_controls:` block IN PLACE (every other line, comments included, is kept;
+    a missing key is appended to the block, a missing block to the file). Written atomically (temp + os.replace) and
+    re-read to check the values landed. -> the path written."""
+    import os
+    import yaml
+    path = Path(path) if path else common.CONFIG / "camera.yaml"
+    lines = path.read_text().splitlines()
+    start = next((i for i, ln in enumerate(lines) if re.match(r"^vision_controls:\s*(#.*)?$", ln)), None)
+    if start is None:
+        lines += ["vision_controls:"] + [f"  {k}: {v}" for k, v in values.items()]
+    else:
+        end = start + 1
+        while end < len(lines) and (lines[end].startswith((" ", "\t")) or not lines[end].strip()):
+            end += 1
+        while end > start + 1 and not lines[end - 1].strip():          # trailing blank lines stay outside the block
+            end -= 1
+        todo = dict(values)
+        for i in range(start + 1, end):
+            m = re.match(r"^(\s+)(\w+):\s*([^#]*?)(\s*#.*)?$", lines[i])
+            if m and m.group(2) in todo:
+                lines[i] = f"{m.group(1)}{m.group(2)}: {todo.pop(m.group(2))}{m.group(4) or ''}"
+        lines[end:end] = [f"  {k}: {v}" for k, v in todo.items()]
+    text = "\n".join(lines) + "\n"
+    got = (yaml.safe_load(text) or {}).get("vision_controls") or {}
+    bad = {k: (v, got.get(k)) for k, v in values.items() if str(got.get(k)) != str(v)}
+    if bad:
+        raise ValueError(f"camera.yaml vision_controls update did not round-trip: {bad}")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+    return path
 
 
 def camera_controls_to_store(rec: dict) -> dict:

@@ -92,6 +92,11 @@ CLIP_U8 = 253          # a pixel with any BGR channel >= this is sensor-clipped:
                        # (NOT an L* threshold: with a raised gamma, unclipped light squares legitimately exceed L* 95)
 GAIN_BOUNDS = (0.65, 1.35)   # photometric gain limits; outside them the frame is NOT comparable with the baseline
 OFFSET_BOUND = 8.0     # |offset| limit (L* units)
+# A light change scales linear XYZ, so L*+16, a* and b* all scale by the same cube-root factor: the L* fit implies a
+# chroma scale (chroma_scale()). Applied only beyond this deadband, so reads near the baseline light (every validated
+# game: gain within a few %) are unchanged; past it a* / b* are normalised too (a deep dimming otherwise looks like a
+# colour change on every tan square and its column).
+CHROMA_DEADBAND = 0.05
 MATCH_GAIN_TOL = 0.10  # |gain - 1| above this: the camera / light no longer matches the empty-board baseline
 MATCH_OFFSET_TOL = 5.0 # |offset| above this (L*): same (calibrate-start / lock-camera / tracker start-up check)
 PHOTOMETRIC_FIT = "per_colour_lts"   # recorded in the baseline: features were normalised with this fit
@@ -216,15 +221,46 @@ class CalibrationMismatch(RuntimeError):
     """Start-position frames cannot be compared with the empty-board baseline (light / exposure changed)."""
 
 
-def photometric_match(raw) -> tuple[bool, str]:
-    """Does a raw photometric fit (L*_now = gain * L*_baseline + offset) say the camera still matches the baseline?
-    Tighter than GAIN_BOUNDS / OFFSET_BOUND (which only decide whether a frame can be read at all)."""
+def _anchor(anchor) -> tuple[float, float]:
+    """(gain, offset) the current light is expected to show relative to the empty-board baseline: [1, 0] = the light
+    of the baseline capture; setup_board.py --reanchor / the tracker's slow adaptation move it."""
+    if anchor is None:
+        return 1.0, 0.0
+    return float(anchor[0]), float(anchor[1])
+
+
+def chroma_scale(gain: float, offset: float, L_ref: float) -> float:
+    """a* / b* scale implied by the applied L* fit (L*_now = gain * L*_base + offset), evaluated at L_ref (the board's
+    median baseline L*): (gain * L_ref + offset + 16) / (L_ref + 16), with the first CHROMA_DEADBAND either side of 1
+    taken out (continuous; 1.0 inside it)."""
+    c = (gain * L_ref + offset + 16.0) / (L_ref + 16.0)
+    if not np.isfinite(c) or c <= 0:
+        return 1.0
+    d = c - 1.0
+    return float(1.0 + np.sign(d) * max(abs(d) - CHROMA_DEADBAND, 0.0))
+
+
+def photometric_readable(raw, anchor=None) -> bool:
+    """Can a frame with this raw fit be read at all: gain / anchor gain within GAIN_BOUNDS, |offset - anchor offset|
+    <= OFFSET_BOUND (anchor [1, 0]: the absolute bounds used before the anchor existed)."""
+    a0, b0 = _anchor(anchor)
+    a, b = float(raw[0]), float(raw[1])
+    return bool(np.isfinite(a) and np.isfinite(b) and GAIN_BOUNDS[0] <= a / a0 <= GAIN_BOUNDS[1]
+                and abs(b - b0) <= OFFSET_BOUND)
+
+
+def photometric_match(raw, anchor=None) -> tuple[bool, str]:
+    """Does a raw photometric fit (L*_now = gain * L*_baseline + offset) say the camera still matches the baseline
+    (relative to its photometric anchor, default [1, 0])? Tighter than GAIN_BOUNDS / OFFSET_BOUND (which only decide
+    whether a frame can be read at all)."""
     a, b = (float(raw[0]), float(raw[1])) if raw is not None else (float("nan"), float("nan"))
     if not (np.isfinite(a) and np.isfinite(b)):
         return False, "no photometric fit (too few usable empty squares)"
-    ok = abs(a - 1.0) <= MATCH_GAIN_TOL and abs(b) <= MATCH_OFFSET_TOL
-    msg = (f"L*_now = {a:.3f} x L*_baseline {b:+.1f} (match needs |gain-1| <= {MATCH_GAIN_TOL}, "
-           f"|offset| <= {MATCH_OFFSET_TOL})")
+    a0, b0 = _anchor(anchor)
+    ok = abs(a / a0 - 1.0) <= MATCH_GAIN_TOL and abs(b - b0) <= MATCH_OFFSET_TOL
+    rel = "" if (a0, b0) == (1.0, 0.0) else f" vs the anchor {a0:.3f} x {b0:+.1f}"
+    msg = (f"L*_now = {a:.3f} x L*_baseline {b:+.1f}{rel} (match needs |gain/anchor-1| <= {MATCH_GAIN_TOL}, "
+           f"|offset-anchor| <= {MATCH_OFFSET_TOL})")
     return ok, msg
 
 
@@ -301,6 +337,21 @@ class SquareClassifier:
     def trained(self) -> bool:
         return "model" in self.base
 
+    @property
+    def anchor(self) -> tuple[float, float]:
+        """The baseline's photometric anchor (gain, offset): [1, 0] unless setup_board.py --reanchor measured the
+        light changed since the empty-board capture."""
+        return _anchor(self.base.get("photometric_anchor"))
+
+    def source_frames(self, pattern: str = "empty_*.png") -> list:
+        """The calibration frames saved next to this baseline (its `source` dir), [] if gone."""
+        src = self.base.get("source")
+        if not src:
+            return []
+        d = Path(src) if Path(src).is_absolute() else common.REPO / src
+        files = sorted(d.glob(pattern)) if d.is_dir() else []
+        return [f for f in (cv2.imread(str(p)) for p in files) if f is not None]
+
     def projector(self, q6=None, size=None) -> BoardProjector:
         """The calibration-time projector (incl. a refined H) at the CURRENT joints / frame size, carrying the drift
         zero reference (.registration_ref: the inner-corner pixels measured in the calibration frames)."""
@@ -324,8 +375,7 @@ class SquareClassifier:
         if not src or "projector" not in self.base:
             return None
         d = Path(src) if Path(src).is_absolute() else common.REPO / src
-        files = sorted(d.glob("empty_*.png")) if d.is_dir() else []
-        frames = [f for f in (cv2.imread(str(p)) for p in files) if f is not None]
+        frames = self.source_frames("empty_*.png")
         size = tuple(self.base.get("size") or ())
         if not frames or (size and (frames[0].shape[1], frames[0].shape[0]) != size):
             return None
@@ -340,12 +390,17 @@ class SquareClassifier:
         lab = _lab(raw)
         return (lab, (raw >= CLIP_U8).any(-1)) if with_clip else lab
 
-    def features(self, frame, projector, empty_hint=None) -> np.ndarray:
-        """(64, len(FEATURES)) feature matrix for one BGR frame."""
+    def features(self, frame, projector, empty_hint=None, anchor=None) -> np.ndarray:
+        """(64, len(FEATURES)) feature matrix for one BGR frame. anchor: expected (gain, offset) of the current light
+        (default: the baseline's photometric_anchor); the applied fit is clamped around it."""
         lab, clip = self._patches(frame, projector, with_clip=True)
-        gain, offset, raw = self.photometric(lab, empty_hint, clip)
+        gain, offset, raw = self.photometric(lab, empty_hint, clip, anchor=self.anchor if anchor is None else anchor)
         lab = lab.copy()
         lab[..., 0] = (lab[..., 0] - offset) / gain
+        cs = self.chroma_scale(gain, offset)
+        if cs != 1.0:
+            lab[..., 1:] /= cs
+        self.last_chroma_scale = cs
         base = self._aligned_base(lab)                                   # (64, n, n, 3) best baseline pixel per pixel
         dE = np.sqrt(((lab - base) ** 2).sum(-1))                       # (64, n, n)
         core = CORE[None]
@@ -398,6 +453,9 @@ class SquareClassifier:
             return np.full((64, 2), np.nan), np.full((64, nz), np.nan)
         cur = _lab(_sample(frame, uv))
         cur[..., 0] = (cur[..., 0] - offset) / gain
+        cs = self.chroma_scale(gain, offset)
+        if cs != 1.0:
+            cur[..., 1:] /= cs
         dE = np.sqrt(((cur[None] - self.arr["base_spine_lab"]) ** 2).sum(-1)).min(0)      # (64, nz, nw)
         # across-band L* step (see COL_EDGE_VETO): current minus the empty board's largest (over the shifts)
         step_cur = np.abs(np.diff(cur[..., 0], axis=-1)).max(-1)                              # (64, nz)
@@ -418,12 +476,22 @@ class SquareClassifier:
         frac = np.where(n_ok >= SPINE_MIN_BINS, frac, np.nan)
         return np.column_stack([med, frac]), prof
 
-    def photometric(self, lab: np.ndarray, empty_hint=None, clip=None):
+    def chroma_scale(self, gain: float, offset: float) -> float:
+        """see the module function chroma_scale(); L_ref = the median baseline L* of the board (cached)."""
+        bl = self.arr["base_lab"]
+        key, L_ref = getattr(self, "_L_ref", (None, None))
+        if key is not bl:                                  # recomputed when calibrate_empty replaces the baseline
+            L_ref = float(np.median(bl[..., 0]))
+            self._L_ref = (bl, L_ref)
+        return chroma_scale(gain, offset, L_ref)
+
+    def photometric(self, lab: np.ndarray, empty_hint=None, clip=None, anchor=None):
         """L_cur ~= gain * L_base + offset, fitted on per-square medians of squares believed empty (else all squares,
         with outlier rejection for pieces). Sensor-clipped pixels (any BGR >= CLIP_U8) in either image are excluded, and squares that are
         mostly clipped are dropped, so highlight clipping cannot skew it. Light and dark squares give two well
         separated clusters, so gain and offset are both determined. Returns (gain, offset, (raw_gain, raw_offset));
-        the applied values are clamped to GAIN_BOUNDS / +-OFFSET_BOUND."""
+        the applied values are clamped to anchor gain x GAIN_BOUNDS / anchor offset +-OFFSET_BOUND (anchor None = [1, 0]:
+        the absolute bounds)."""
         base_L = self.arr["base_lab"][..., 0].reshape(64, -1)
         cur_L = lab[..., 0].reshape(64, -1)
         base_clip = self.arr.get("base_clip")
@@ -464,7 +532,9 @@ class SquareClassifier:
             sel |= core                                      # keep both colours in the final inlier set
         a, b = fit(sel)
         raw = (float(a), float(b))
-        return float(np.clip(a, *GAIN_BOUNDS)), float(np.clip(b, -OFFSET_BOUND, OFFSET_BOUND)), raw
+        a0, b0 = _anchor(anchor)
+        return (float(np.clip(a, a0 * GAIN_BOUNDS[0], a0 * GAIN_BOUNDS[1])),
+                float(np.clip(b, b0 - OFFSET_BOUND, b0 + OFFSET_BOUND)), raw)
 
     def _aligned_base(self, lab: np.ndarray) -> np.ndarray:
         """Per pixel, the baseline pixel within +-SHIFT_PX that is closest in Lab (shift-tolerant differencing)."""
@@ -585,13 +655,14 @@ class SquareClassifier:
             Xs.append(self.features(f, projector, empty_hint))
             Cs.append(self.last_column)
             a, b = self.last_photometric_raw
-            if not (GAIN_BOUNDS[0] <= a <= GAIN_BOUNDS[1]) or abs(b) > OFFSET_BOUND:
+            if not photometric_readable((a, b), self.anchor):
                 raise CalibrationMismatch(
                     f"these frames are not photometrically comparable with the empty-board baseline: "
-                    f"L*_now = {a:.2f} x L*_baseline {b:+.1f} (allowed gain {GAIN_BOUNDS}, |offset| <= {OFFSET_BOUND}).\n"
+                    f"L*_now = {a:.2f} x L*_baseline {b:+.1f} (allowed gain {GAIN_BOUNDS}, |offset| <= {OFFSET_BOUND}"
+                    f"{'' if self.anchor == (1.0, 0.0) else ' around the anchor ' + str(self.anchor)}).\n"
                     f"The lighting or exposure changed between --calibrate-empty and --calibrate-start. Keep the "
                     f"light and camera.yaml exposure fixed and re-run BOTH --calibrate-empty and --calibrate-start.")
-            ok, msg = photometric_match(self.last_photometric_raw)
+            ok, msg = photometric_match(self.last_photometric_raw, self.anchor)
             if not ok:
                 text = (f"the camera brightness does not match the empty-board baseline: {msg}.\nThe exposure or the "
                         f"light changed since --calibrate-empty (or the controls did not lock: check its readback). Run "
@@ -820,13 +891,16 @@ class SquareClassifier:
     def predict_proba(self, X):
         return self._proba(self.base["model"], X)
 
-    def classify(self, frame, projector, empty_hint=None) -> dict:
+    def classify(self, frame, projector, empty_hint=None, anchor=None) -> dict:
         """-> {probs (64, 3), states [64], conf [64], outlier [64], per_square {sq: {...}}, gain,
-        patch_L (64, N, N) photometrically normalised L* patches (frame-to-frame patch_delta)}"""
+        patch_L (64, N, N) photometrically normalised L* patches (frame-to-frame patch_delta)}.
+        anchor: the expected (gain, offset) of the current light (default: the baseline's photometric_anchor, [1, 0]
+        unless re-anchored); photometric_ok and the applied-fit clamp are relative to it (the tracker adapts it slowly)."""
         if not self.trained:
             raise SystemExit("classifier not trained: run --calibrate-start")
         self.check_compatible()
-        X = self.features(frame, projector, empty_hint)
+        anchor = self.anchor if anchor is None else _anchor(anchor)
+        X = self.features(frame, projector, empty_hint, anchor=anchor)
         C = self.last_column
         p = self.predict_proba(X)
         base_gated = self.gate_mask(X)
@@ -859,8 +933,84 @@ class SquareClassifier:
                 "column": C, "column_gated": col_gated, "column_vetoed": col_vetoed, "col_edge": E,
                 "spine": self.last_spine, "feature_mode": self.mode,
                 "features": X, "patch_L": self.last_L, "gain": self.last_gain, "offset": self.last_offset,
-                "photometric_ok": bool(GAIN_BOUNDS[0] <= a <= GAIN_BOUNDS[1] and abs(b) <= OFFSET_BOUND),
-                "photometric_raw": [round(a, 3), round(b, 2)]}
+                "photometric_ok": photometric_readable((a, b), anchor),
+                "photometric_raw": [round(a, 3), round(b, 2)], "photometric_anchor": [round(anchor[0], 4),
+                                                                                       round(anchor[1], 3)]}
+
+
+# --------------------------------------------------------------------------- start-position orientation
+# The empty sheet fixes the labels only up to a half turn (a1 dark: 0 or 180 deg; board_projector.label_lattice). The
+# starting pieces settle it: they stand on two opposite bands (ranks 1-2 + 7-8, or -- set up across the sheet --
+# files a-b + g-h), and the brighter band is White. 90 / 270 deg cannot be relabelled on this sheet (a1 would be light,
+# so every per-colour model would be wrong): it is refused with a fix.
+ORIENT = {"occ_ratio": 1.5,      # median core dE of the occupied bands >= this x the other bands (floor 1 dE)
+          "white_gap_L": 8.0}    # the two piece bands' median L* of the changed pixels must differ by >= this
+
+
+def infer_start_orientation(clf: "SquareClassifier", frames, projector) -> dict:
+    """Where the STARTING position stands under the current labels, from per-square change vs the empty baseline
+    (calibrate_empty must have run): -> {rotation 0 / 90 / 180 / 270 (the relabel() that puts White on ranks 1-2),
+    axis 'ranks' / 'files', scores}. Raises CalibrationMismatch when the bands or the colours are not clear."""
+    X = np.mean([clf.features(f, projector) for f in frames], axis=0)
+    d = X[:, FEATURES.index("d_core")]
+    Lc = X[:, FEATURES.index("L_chg")]
+    fi = np.array([f for _, f, _ in SQUARES])
+    ri = np.array([r for _, _, r in SQUARES])
+    rank_band = np.isin(ri, (1, 2, 7, 8)) & np.isin(fi, (2, 3, 4, 5))       # occupied only if pieces stand on ranks
+    file_band = np.isin(fi, (0, 1, 6, 7)) & np.isin(ri, (3, 4, 5, 6))       # occupied only if they stand on files
+    occ_r, occ_f = float(np.median(d[rank_band])), float(np.median(d[file_band]))
+    scores = {"occupancy_ranks_1278": round(occ_r, 2), "occupancy_files_abgh": round(occ_f, 2)}
+    k = ORIENT["occ_ratio"]
+    if occ_r >= k * max(occ_f, 1.0):
+        axis, A, B, names = "ranks", np.isin(ri, (1, 2)), np.isin(ri, (7, 8)), ("ranks 1-2", "ranks 7-8")
+    elif occ_f >= k * max(occ_r, 1.0):
+        axis, A, B, names = "files", np.isin(fi, (0, 1)), np.isin(fi, (6, 7)), ("files a-b", "files g-h")
+    else:
+        raise CalibrationMismatch(f"cannot tell where the starting pieces stand (median change {occ_r:.1f} on ranks "
+                                  f"1-2 / 7-8 vs {occ_f:.1f} on files a-b / g-h): set up the full starting position, "
+                                  f"hands away")
+    LA, LB = float(np.median(Lc[A])), float(np.median(Lc[B]))
+    scores.update(axis=axis, L_band={names[0]: round(LA, 1), names[1]: round(LB, 1)})
+    if abs(LA - LB) < ORIENT["white_gap_L"]:
+        raise CalibrationMismatch(f"cannot tell White from Black: the piece bands {names[0]} / {names[1]} read L* "
+                                  f"{LA:.1f} / {LB:.1f} (needs a gap >= {ORIENT['white_gap_L']:g})")
+    white_A = LA > LB
+    rot = {("ranks", True): 0, ("ranks", False): 180, ("files", True): 270, ("files", False): 90}[(axis, white_A)]
+    return {"rotation": rot, "axis": axis, "white_on": names[0] if white_A else names[1], "scores": scores}
+
+
+def orient_and_calibrate(clf: "SquareClassifier", empty_frames, start_frames, projector, strict: bool = True) -> dict:
+    """calibrate_start() after checking the labels against the starting pieces (infer_start_orientation):
+    0 deg -> train; 180 deg -> projector.relabel(180), the empty baseline recomputed from empty_frames under the new
+    labels, then train; 90 / 270 deg -> CalibrationMismatch (pieces along the files: a1 must be dark at White's left).
+    Recorded in base['orientation_check']. -> that record."""
+    o = infer_start_orientation(clf, start_frames, projector)
+    rot = o["rotation"]
+    if rot in (90, 270):
+        raise CalibrationMismatch(
+            f"the starting pieces stand along the files (White on {o['white_on']}): on this sheet a1 must be a DARK "
+            f"square at White's left, so White stands on ranks 1-2. Turn the PIECES (not the sheet) by 90 deg and "
+            f"set them up again")
+    if rot == 180:
+        if not empty_frames:
+            raise CalibrationMismatch(
+                "White stands on ranks 7-8 of the current labels (the board was labelled the wrong way round), and the "
+                "empty-board frames needed to relabel it are gone: re-run --calibrate-empty (or setup_board.py)")
+        print("NOTE: White stands on ranks 7-8 of the current labels: relabelling the board by 180 deg and "
+              "recomputing the empty-board baseline from its frames", flush=True)
+        keep = {k: clf.base[k] for k in ("pose", "preflight", "camera_controls", "source", "photometric_anchor")
+                if k in clf.base}
+        projector.relabel(180)
+        clf.calibrate_empty(empty_frames, projector, None, source=keep.get("source", ""), feature_mode=clf.mode)
+        clf.base.update(keep)
+        o2 = infer_start_orientation(clf, start_frames, projector)
+        if o2["rotation"] != 0:
+            raise CalibrationMismatch(f"relabelled by 180 deg, but the pieces now read as {o2['rotation']} deg off: "
+                                      f"check the starting position and recapture")
+    clf.calibrate_start(start_frames, projector, strict=strict)
+    clf.base["orientation_check"] = {"rotation_found": rot, "relabelled": rot == 180, "white_on": o["white_on"],
+                                     "scores": o["scores"], "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    return clf.base["orientation_check"]
 
 
 # --------------------------------------------------------------------------- display
@@ -1018,7 +1168,16 @@ def cmd_calibrate_start(args):
     for k, f in enumerate(frames):
         cv2.imwrite(str(od / f"start_{k:02d}.png"), f)
     try:
-        clf.calibrate_start(frames, proj, strict=not args.force)
+        if args.no_orient:
+            clf.calibrate_start(frames, proj, strict=not args.force)
+        else:
+            oc = orient_and_calibrate(clf, clf.source_frames("empty_*.png"), frames, proj, strict=not args.force)
+            print(f"orientation: White on {oc['white_on']} ({'relabelled 180 deg' if oc['relabelled'] else 'labels OK'})",
+                  flush=True)
+            if oc["relabelled"]:
+                print("WARNING: custom/config/board_poses.json still has the old labelling (the arm's board pose): "
+                      "re-run custom/calibration/board_calibration.py --flip, or custom/scripts/setup_board.py",
+                      flush=True)
     except CalibrationMismatch as e:
         raise SystemExit(f"NOT SAVED: {e}\n(frames kept in {common.rel(od)})")
     res = clf.classify(frames[-1], proj, empty_hint=start_labels() == 0)
@@ -1065,8 +1224,8 @@ def cmd_test(args):
     if not res["photometric_ok"]:
         print("WARNING: lighting / exposure differs from the empty-board baseline beyond the allowed range: "
               "results are unreliable; recalibrate (--calibrate-empty, then --calibrate-start)")
-    elif not photometric_match(res["photometric_raw"])[0]:
-        print(f"WARNING: camera brightness drifted from the baseline ({photometric_match(res['photometric_raw'])[1]}): "
+    elif not photometric_match(res["photometric_raw"], _anchor(clf.base.get("photometric_anchor")))[0]:
+        print(f"WARNING: camera brightness drifted from the baseline ({photometric_match(res['photometric_raw'], _anchor(clf.base.get('photometric_anchor')))[1]}): "
               f"run --lock-camera; if it still fails, --calibrate-empty + --calibrate-start")
     gated = [n for n, d in res["per_square"].items() if d["empty_gate"]]
     colg = [n for n, d in res["per_square"].items() if d.get("column_gate")]
@@ -1104,7 +1263,7 @@ def cmd_lock_camera(args):
     finally:
         cap.release()
     res = clf.classify(med, proj, empty_hint=np.ones(64, bool))
-    match, msg = photometric_match(res["photometric_raw"])
+    match, msg = photometric_match(res["photometric_raw"], _anchor(clf.base.get("photometric_anchor")))
     print(f"camera readback: {'OK' if got.get('verified') else 'MISMATCH ' + str(got.get('problems'))}\n"
           f"photometric check vs the baseline (cleared board): {msg} -> {'OK' if match else 'MISMATCH'}", flush=True)
     failed = []
@@ -1178,6 +1337,8 @@ def main():
                          "default) or 'flat' (base footprint only, as before 2026-12-09)")
     ap.add_argument("--fen", help="--test: the position on the board (default: start); picks the registration corners")
     ap.add_argument("--no-register", action="store_true", help="--test: no camera-drift registration")
+    ap.add_argument("--no-orient", action="store_true", help="--calibrate-start: skip the start-position orientation "
+                                                             "check (no 180 deg relabelling)")
     ap.add_argument("--release-torque", action="store_true",
                     help="disable follower torque at the end (default: never; the arm keeps holding its pose)")
     args = ap.parse_args()

@@ -8,7 +8,7 @@
   - **Phase 0 (Baseline & Env):** COMPLETE (`docs/baseline-commit.txt`, `docs/baseline-freeze.txt`).
   - **Phase 1 (Physical Arm Control):** COMPLETE (ports verified, motor calibrations saved).
   - **Phase 2 (Camera & Board Calibration):** COMPLETE — 2A Intrinsics (`1.04 px` RMS); 2B Hand-Eye (`2.74 px` per-coord / `3.87 px` 2D RMS, `custom/config/hand_eye.json`); 2C Board Calibration (`0.21 mm` fit on the original `28.0 mm` board, `custom/config/board_poses.json`; the vision stack now uses the 30 mm floor sheet, see the state updates below).
-  - **Phase 3 (Vision & Game-State Tracking):** ACTIVE FOCUS — fixed-exposure camera, `3d_column` square classifier, Tier 1 + height-aware parallax tracker, live drift registration, 1-ply take-back detection. Offline suite `tests/test_vision_custom.py` sections 1–29 pass; first complete live game verified (`game_20261210_160625`, 32. Qc6#). Current state: the 2026-12-10 section at the end of this file.
+  - **Phase 3 (Vision & Game-State Tracking):** ACTIVE FOCUS — fixed-exposure camera, `3d_column` square classifier, Tier 1 + height-aware parallax tracker, live drift registration, 1-ply take-back detection. Offline suite `tests/test_vision_custom.py` sections 1–35 pass (280 checks); first complete live game verified (`game_20261210_160625`, 32. Qc6#). Vision-first auto-setup (`custom/scripts/setup_board.py`, branch `feat/vision-auto-setup`) is offline-verified and awaiting hardware. Current state: the last two sections of this file.
 
 ---
 
@@ -64,7 +64,7 @@
 - `custom/config/`: `.env` (git-ignored), `camera.yaml`, `board.yaml`, `poses.yaml`, `lerobot_calibration/`, `motor_calibration/`, calibrated JSON outputs (`wrist_camera_intrinsics.json`, `hand_eye.json`, `board_poses.json`), the vision baseline `empty_board_baseline.json` + `.npz` (both tracked), and `archive_toy24mm/`.
 - `custom/robotics/`: `shake_test_custom.py`, `read_position.py`, `dualshock_ik_v2.py`.
 - `custom/calibration/`: Linux-adapted Phase 2 scripts (`camera_calibration.py`, `hand_eye.py`, `board_calibration.py`).
-- `custom/scripts/`: `torque_lock.py` (`--lock-now`), `sync_calibration.sh` (motor calibration export/install, see `TEAM_SYNC.md`).
+- `custom/scripts/`: `torque_lock.py` (`--lock-now`), `sync_calibration.sh` (motor calibration export/install, see `TEAM_SYNC.md`), `setup_board.py` (vision-first board setup / `--reanchor`, see the last section).
 - `custom/vision/` (Phase 3): `common_vision.py`, `board_projector.py`, `square_classifier.py`, `game_state_tracker.py`, `arm_motion.py`. Runtime output (`custom/vision/output/`: `calib_*`, `classify_*`, `game_*` with `events.jsonl`) is git-ignored and stays local.
 - `custom/manipulation/`, `custom/chess/`, `custom/integration/`: Hardware-adapted overrides for Phases 4–8.
 - `tests/`: `test_ik_convergence.py`, `test_ik_weights.py`, `test_calibration_custom.py`, `test_vision_custom.py` (Phase 3 offline suite).
@@ -287,3 +287,168 @@
 2. `square_classifier.py --test` on a set position (add `--fen` for a non-start position). It prints the measured drift and any column-vetoed squares. If the drift is > 2.5 px, recalibrate (`--calibrate-empty` + `--calibrate-start`) before a game (see the open issue above).
 3. Games with the defaults. Watch `registration` dx/dy in `events.jsonl`, and any `registration_jump` / `registration_drift` / `registration_lost` events. Above about 10 px, re-check the arm's hold (`watch_droop_deg`) or recalibrate.
 4. Optionally, `python custom/vision/arm_motion.py --goto watch_pose`: a typed-`MOVE`-gated smooth return to watch. Set `watch_droop_deg` only if the settle error shows a consistent sag.
+
+---
+
+## Vision-First Auto-Setup & Self-Healing Plan (2026-12-10, branch `feat/vision-auto-setup`)
+
+### Goal
+- **Before:** setting up the board took five manual steps:
+  1. `torque_lock`
+  2. `board_calibration --click`
+  3. `--calibrate-empty --click-refine`
+  4. `--calibrate-start`
+  5. `--test`
+- **Problems with that setup:**
+  - **Auto 7×7 refinement needed clicks:** it required FK within 0.4 square, and FK is 22–26 px off on this rig.
+  - **`board_poses.json` is stored `accepted: false`:** it was written with `--force` (scale_rank 0.926).
+  - **Start-up offsets were never corrected:** a +3.0 px offset went uncorrected for 44 reads (`game_20261210_160625`).
+  - **Far-rank moves could be missed:** a move could stay below the motion wake.
+  - **Slow light drift broke the baseline.**
+- **Now:**
+  - one wizard, `custom/scripts/setup_board.py`, plus `--reanchor`;
+  - FK-independent corner locking and a 49-corner PnP board pose;
+  - self-healing reads: a read-0 drift allowance, an idle re-check, and an adaptive photometric anchor.
+- **Isolation:**
+  - All work is on `feat/vision-auto-setup`, branched from `phase3-vision` @ 783535e. The base was clean, so no checkpoint commit was needed.
+  - `upstream/`, `.env` and the live configs were not touched: `empty_board_baseline.{json,npz}`, `board_poses.json`, `poses.yaml` and `camera.yaml` are sha256-identical before and after.
+  - No hardware was used.
+
+### Review Decisions (Approved 2026-12-10)
+1. **Exposure band:** the default is L\* 62–68, aiming for the top (68). `--target-light-L LO HI` changes it and `--keep-exposure` skips the sweep. The 64/64 self-test is the guard.
+   - **Note:** the validated exposure 210 gives L\* ≈ 73–74, so the sweep will normally lower it. In the synthetic rig it chose 149.
+   - **To keep today's validated exposure:** use `--keep-exposure`.
+2. **Torque:**
+   - The wizard never disables torque, except with `--release-torque` plus a typed `RELEASE` before the preview.
+   - Enter in the preview engages torque at the present pose (`arm_motion.LeRobotBus`, Goal = Present, no motion).
+   - Every exit keeps torque on.
+3. **Orientation:** only 0° and 180° keep a1 dark. Pieces set up along the files (90° / 270°) are refused with "a1 must be a dark square".
+4. **PnP object points:** the sheet plane (z = 0, `square_size_mm`). `board_height_mm` only feeds the legacy 2D fit and a warning when PnP puts the sheet > 10 mm away from it.
+5. **`--reanchor --fen`:** defaults to the start position.
+6. **Soft gate:**
+   - PnP reprojection rms > 5 px only warns.
+   - Legacy `fit_acceptance` problems become stored `warnings`.
+   - Sessions are written `accepted: true`.
+   - `board_calibration.py --force` is a no-op.
+7. **Deferred writes (stricter than the plan):** the wizard writes nothing to `custom/config/` until the 64/64 self-test passes. This covers `watch_pose`, `camera.yaml`, the baseline and `board_poses.json`.
+   - Then the old files are backed up to `custom/vision/output/setup_<ts>/backup/`.
+   - `camera.yaml` is edited in place first; if that fails, the staged temp files are removed.
+   - The baseline json/npz and `board_poses.json` are then installed with `os.replace`, and `watch_pose` is saved with an atomic `save_pose`.
+   - Q or any failure at an earlier point writes nothing.
+8. **Chroma scale (added during verification):**
+   - **Why:** a real light change scales linear XYZ, so L\*+16, a\* and b\* all scale by the same cube-root factor. With only L\* corrected, the anchor followed a slow ×0.55 dimming, but every tan square and its column then read as a colour change. The result was `board_mismatch` / `occluded` where `lighting_changed` was the honest answer.
+   - **Fix:** `square_classifier.chroma_scale()` applies the implied a\*/b\* scale past a ±5 % deadband (`CHROMA_DEADBAND`). Reads near the baseline light are therefore bit-identical to before.
+
+### What Changed, by File
+- **`custom/vision/board_projector.py` (Stage 1):**
+  - **Lattice:** `detect_lattice` → `lattice_check` → `label_lattice`.
+    - `detect_lattice` uses `common.detect_board`, with a full-resolution retry; there is no `findChessboardCornersSB` fallback because it segfaults.
+    - `lattice_check` tests line straightness, the cross-ratio and the H rms.
+    - `label_lattice` filters by handedness and the colour parity of the printed squares.
+    - For 0° vs 180°: an explicit flip wins, then the FK direction (no distance gate), then the camera side vs `board.yaml orientation`.
+  - **`refine_with_corners` and `relabel(rot)`:** `refine_with_corners` now uses the lattice; the FK distance is informational only. `relabel(rot)` applies a 180° turn of the labels.
+  - **PnP helpers:**
+    - `pnp_board_pose` (49 corners) and `pnp_from_points` (≥ 4, for clicked corners);
+    - `T_base_cam`, `plane_from_H`, `board_frame_xyz`.
+  - **PnP board pose in `BoardProjector`:** a session with `T_base_board` is used directly (`fk_model: pnp`).
+  - **Read-0 registration allowance:** `REGISTRATION` gains `startup_max_px 4.0`, `startup_min_inliers 24` and `startup_min_frac 0.80`.
+    - Read 0 may step up to 4 px when ≥ 24 corners and ≥ 80 % agree; otherwise 2.5 px.
+    - **Toward zero (added after the replays):** with the same consensus, a later read may also step up to 4 px back toward the calibration zero, if the step brings the drift at least half its length closer to (0, 0).
+      - **Why:** in `game_20261210_160625` the +3 px start-up offset went away after read 44. With the read-0 allowance alone, the tracker then held a stale +3 px for 113 reads.
+      - **Unchanged:** steps away from zero or sideways keep the 2.5 px clamp, and `rearm()` still allows 15 px.
+- **`custom/calibration/board_calibration.py`:**
+  - **Default mode:** automatic, lattice + 49-corner PnP on the 1080p capture.
+  - **Fallback:** `--click` forces the 4-click path, which is also used when the lattice is not found. `--flip` takes the other 0/180 labelling.
+  - **Session fields:** `T_base_board`, `T_cam_board`, `pnp_rms_px`, `pnp_board_z_mm`, `tilt_deg`, `warnings`, `method: lattice_7x7_pnp`.
+  - **New functions:**
+    - `fit_board_from_corners` (N points);
+    - `board_session` / `board_session_from_pnp`;
+    - `board_poses_doc` and atomic `write_board_poses`.
+  - **Soft-gate constants:** `PNP_RMS_WARN_PX 5`, `Z_WARN_MM 10`, `TILT_WARN_DEG`.
+- **`custom/vision/square_classifier.py` (Stage 2):**
+  - **Orientation:**
+    - `infer_start_orientation` decides from the occupied rank pairs vs file pairs, and the brighter band is White.
+    - `orient_and_calibrate` is used by `--calibrate-start`; `--no-orient` turns it off.
+    - On a 180° result it relabels and re-runs `calibrate_empty` from the baseline's saved `empty_*.png`. It warns that `board_poses.json` is stale.
+  - **Photometric anchor:** the baseline stores `photometric_anchor` (default `[1, 0]`). The clamp, `photometric_ok` and `photometric_match` are all relative to it. `calibrate_start` keeps the absolute check.
+  - **Chroma scale:** `chroma_scale()`, as in decision 8.
+- **`custom/vision/game_state_tracker.py`:**
+  - **`clean_empty_hint()`:** the tracked empties, minus squares with an expected overhang and minus last read's outliers or column-dirty squares.
+  - **Anchor EMA:** α 0.2, on final reads (`move` / `no_change` / `takeback`) with ≥ 8 hint squares.
+    - Events carry `photometric {gain, offset, anchor, n_hint}`.
+    - One `lighting_drift` note past 0.10 gain or 5 L\*.
+  - **Idle re-check (`--idle-recheck-sec S`, default 1.5, 0 = off):** after a final read, a still board is re-read every S s.
+    - A `no_change` re-read is silent: no event, no frame file, no eval count, and `observe()` returns None.
+    - Anything else goes through the normal path.
+  - **Opt-out:** `--no-photo-adapt` turns anchor adaptation off.
+- **`custom/vision/common_vision.py`:**
+  - `load_poses`;
+  - atomic `save_pose`;
+  - `update_vision_controls`: edits the `vision_controls` lines in place, keeps comments, validates by round trip, writes atomically.
+- **`custom/scripts/setup_board.py` (Stage 3, new):** described in its docstring.
+  - **Design:** `SetupWizard(cam, arm, ui, paths, …)` has injectable camera, arm, UI and config paths, which the offline test uses. LeRobot and the camera are only touched by `main()`.
+  - **Flow:**
+    1. Preview: lattice overlay, R / Enter / Q, margin ≥ 15 px.
+    2. Enter: torque lock at the present pose, joint margin ≥ 5°.
+    3. Exposure sweep: binary search over 50–600, < 0.5 % clipped pixels, readback must verify.
+    4. In-memory baseline:
+       - 5 empty frames, then PnP, pre-flight and `3d_column`;
+       - 6 start frames, with the orientation decided from the pieces;
+       - a 64/64 self-test loaded exactly as the tracker loads it. R retries; Q aborts with nothing written.
+    5. Backup, then atomic writes.
+  - **`--reanchor [--fen FEN]`:**
+    - **Measurement:** the baseline's camera controls are re-applied, and the corners clear of the FEN's parallax shadows are measured. This needs ≥ 12 corners and ≥ 60 % agreeing, at most 15 px.
+    - **Update:** an affine (or translation) fit on those corners moves H. The drift zero reference, `spine_uv`, the PnP pose and the photometric anchor (from the clean empties) follow.
+    - **Write:** only after the result reads the FEN 64/64. `watch_pose` is updated when the joints moved > 0.3°.
+
+### New / Changed Flags
+| Script | Flag | Meaning |
+|---|---|---|
+| `setup_board.py` | *(none)* | Full setup: empty board → pieces → 64/64 → write |
+| `setup_board.py` | `--reanchor [--fen FEN]` | Re-anchor the existing baseline to the present camera, arm and light; pieces may stay on the board |
+| `setup_board.py` | `--release-torque` | Typed `RELEASE`, then torque off before the preview so the arm can be posed by hand; Enter locks it again |
+| `setup_board.py` | `--keep-exposure` | Skip the exposure sweep (keep the `camera.yaml` values, e.g. the validated 210) |
+| `setup_board.py` | `--target-light-L LO HI` | Light-square L\* band for the sweep (default 62 68) |
+| `setup_board.py` | `--frames N` | Frames per capture step |
+| `game_state_tracker.py` | `--idle-recheck-sec S` | Idle re-check period (default 1.5; 0 = off) |
+| `game_state_tracker.py` | `--no-photo-adapt` | Keep the photometric anchor fixed (A/B) |
+| `square_classifier.py` | `--no-orient` | `--calibrate-start` without automatic 0/180 inference |
+| `board_calibration.py` | *(default)* / `--click` / `--flip` | Automatic lattice + PnP / forced 4-click / other 0-180 labelling |
+| `board_calibration.py` | `--force` | No-op (soft gate: always written, with stored warnings) |
+
+### Verification (Offline Only, 2026-12-10)
+- **Test suite:** `tests/test_vision_custom.py` sections 1–35 report `ALL PHASE 3 VISION TESTS PASSED` with 280 `ok` checks (249 before). Sections 1–29 are unchanged. The new sections:
+  - **30.** The lattice, at a new angle and with every roll.
+  - **31.** Orientation.
+  - **32.** PnP: 0.05° / 0.16 mm against an exact synthetic pose.
+  - **33.** The idle re-check and the read-0 allowance.
+  - **34.** The anchor and chroma correction, on a ×1.0 → ×0.55 ramp.
+  - **35.** `setup_board.py`, with a mock camera, arm and UI and temp config:
+    - abort writes nothing;
+    - a full run reaches 64/64;
+    - `--reanchor` follows a (+4, −2) px move.
+- **`--help`:** `setup_board.py`, `game_state_tracker.py`, `board_calibration.py` and `square_classifier.py` all work offline.
+- **Read-only real replays:** each game's classifier was trained in memory from its own `calib_*` (as `--train-from`, never saved), with `log_dir=None`. They were run on HEAD 783535e and on this branch:
+  | Game | Calibration | HEAD 783535e | This branch |
+  |---|---|---|---|
+  | `game_20261209_214744` | `calib_20261209_214606` | 23 plies, final `1rbq1rk1/2pp1ppp/p1n3n1/2P1p3/2N1P3/B1PQ1N2/P4PPP/R4RK1 b - - 0 12` | Identical (anchor ends at 0.997 / −0.36) |
+  | `game_20261209_224348` | `calib_20261209_214606` | 36 plies, 6 take-backs incl. exd5, final `r2q1rk1/p4ppp/1p6/3p4/3b4/1B6/PP2QPPP/R4RK1 w - - 0 19` | Identical |
+  | `game_20261210_141147` | `calib_20261210_140943` | 19 plies incl. 10. b4, drift +0.8 → +5.8 px, 0 held reads | Same moves and final FEN; 2 of the 5 `occluded` reads now report `lighting_changed` (anchor offset +2.1 L\*). Both are settle-gate reads. |
+  | `game_20261210_160625` | `calib_20261210_153824` | 63 plies to 32. Qc6#, 1 take-back; read 0 refused the +2.9 px start-up offset; **92 held reads** (2.9–3.7 px jumps ignored) | Same 63 plies and mate; read 0 applies +2.95 px on 29/29 corners, the return toward zero is followed after read 44; **1 held read** |
+- **Earlier real-data check (read-only):** the lattice and 49-corner PnP work on 4 calibration folders where FK is 23–62 px off.
+  - PnP rms is 0.28–0.54 px.
+  - PnP agrees with the H-plane decomposition to ≤ 1 px.
+
+### Open / Limits
+- **Synthetic-only testing:** `setup_board.py` has only been exercised against the synthetic rig. Supervise the first live run, and keep the window visible during the preview.
+- **Photometric model limits:** the model (L\* gain/offset plus the implied chroma scale) assumes a pure intensity change. A colour-temperature change, or a drop outside `GAIN_BOUNDS` relative to the anchor, still needs a full `setup_board.py` run.
+- **No 90° / 270° support:** pieces set up along the files are refused, not relabelled.
+
+### Next (Hardware, One Step at a Time, Only on Explicit Confirmation)
+1. `python custom/scripts/torque_lock.py --lock-now` (only if torque is off).
+2. `python custom/scripts/setup_board.py --keep-exposure` (keeps exposure 210), or without `--keep-exposure` to try the 62–68 band.
+   - Run it on an empty board, then set up the pieces when asked.
+   - It writes only after 64/64; the backups are in `custom/vision/output/setup_<ts>/backup/`.
+3. `square_classifier.py --test`.
+4. A game with the defaults. In `events.jsonl`, watch `registration` (read 0 may apply up to 4 px), `photometric` and any `lighting_drift`.
+5. At a pause, after a `lighting_drift` note or a drift above about 3 px: `setup_board.py --reanchor --fen '<current FEN>'`.

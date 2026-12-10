@@ -82,6 +82,31 @@
     off the printed corners (a clicked H) --calibrate-empty measures the corners (the projection reads +1.7 px of
     fake drift), the calibration frames and the start capture register at (0, 0), the start frames are logged, and
     a baseline without a stored reference measures it from its saved empty frames.
+30. FK-independent 7x7 lattice (SynthRig at a new camera angle): with the FK prior > 40 px and 3 deg off (the old
+    0.4-square match refuses) detect -> lattice_check -> label_lattice locks 49/49 at <= 0.15 px median / 0.5 px max
+    with the right (f, r) labels; camera rolled 90 / 180 / 270 deg labelled right; mirror orderings never chosen;
+    no prior -> the camera side decides; one corner moved 0.3 square fails lattice_check.
+31. Start orientation: correct labels -> 0 deg; a projector relabelled 180 deg is detected from the start pieces,
+    flipped back and trained 64/64; pieces set up along the files (90 deg) refused with the "a1 must be dark" message.
+32. 49-corner PnP (a synthetic camera with an exactly known pose, placed like the real rig): T_base_board within
+    0.3 deg / 2 mm; a projector from the session (FK only, no H) within 1 px at z 0 and at a 56 mm queen top; 5 px
+    corner noise (rms > 5 px) or a sheet 40 mm off board_height still writes (temp path, atomic) accepted with
+    warnings and no --force.
+33. Idle re-check + read-0 start-up allowance: Rf1-e1 below the motion wake is never read with --idle-recheck-sec 0
+    and read exactly once with 1.5; further still reads are silent (no event, no frame file); GridRegistration
+    applies the game_20261210_160625 start-up offset (+2.96 px on 29/29 corners) on read 0 only, and holds it on
+    read 1, at 23 corners, at 77 %, and at 4.5 px; with the same consensus a later step BACK toward zero (+2.96 ->
+    (+0.1, -0.6), as 160625 after read 44) is applied, a sideways step or a 23-corner return is not; the tracker's
+    first read applies a 3 px offset.
+34. Photometric anchor: a slow light ramp x1.0 -> x0.55 (RGB, i.e. L* and chroma) over 19 reads is followed (all
+    no_change, anchor gain < 0.8; the chroma scale implied by the L* fit is applied past a 5 % deadband), while
+    --no-photo-adapt reports lighting_changed and a sudden drop still trips it; clean_empty_hint leaves out d2 under
+    the d3 queen.
+35. setup_board.py (mock camera with exposure-dependent brightness, mock arm, scripted UI, temp config paths): a
+    failed self-test + Q writes nothing; a full run locks torque once, sweeps exposure into L* 62-68 with readback,
+    edits camera.yaml in place (comments kept), saves watch_pose and writes baseline + board_poses.json (PnP)
+    atomically with backups after 64/64; --reanchor follows a (+4, -2) px camera move, x0.9 light and +0.5 deg joints
+    and the reloaded baseline reads 64/64 at drift (0, 0); custom/config sha256 unchanged.
 Nothing is written to custom/config/. Tests 1-6 are pinned to the archived toy-board run (archive_toy24mm/).
 """
 
@@ -100,7 +125,7 @@ import common_vision as cvn  # noqa: E402
 from common_vision import common  # noqa: E402
 import board_calibration  # noqa: E402  (custom/calibration, on sys.path via common_vision)
 from board_projector import BoardProjector, all_squares  # noqa: E402
-from square_classifier import SquareClassifier, labels_from_board, LIGHT  # noqa: E402
+from square_classifier import SquareClassifier, labels_from_board, LIGHT, CLASSES  # noqa: E402
 from game_state_tracker import GameStateTracker, decide, recover, SecondView  # noqa: E402
 
 # Pinned to the archived 24.6 mm toy-board Phase 2C run (legacy session: no nominal_square_mm -> 28 mm C.SQUARE),
@@ -2498,6 +2523,564 @@ def test_drift_consensus_clamp():
               f"{float(np.abs(ref2 - ref).max()) if ref2 is not None else float('nan'):.3f} px, in memory)")
 
 
+# --------------------------------------------------------------------------- 30-35: vision-first setup, self-healing
+def _look_at_H(eye_mm, target_mm, square_mm: float = 30.0, roll_deg: float = 0.0, with_T: bool = False):
+    """(f, r, 1) -> normalised-camera homography of a pinhole at eye_mm (board frame of board_frame_xyz, mm) looking at
+    target_mm and rolled roll_deg about its optical axis (with_T: also the exact T_cam_board, m)."""
+    eye, tgt = np.asarray(eye_mm, float), np.asarray(target_mm, float)
+    z = (tgt - eye) / np.linalg.norm(tgt - eye)
+    x = np.cross(z, [0.0, 0.0, 1.0])
+    x /= np.linalg.norm(x)
+    y = np.cross(z, x)
+    a = np.radians(roll_deg)
+    Rz = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    R = Rz @ np.column_stack([x, y, z]).T                     # board -> camera
+    t = -R @ eye
+    S = float(square_mm)
+    H = np.column_stack([R[:, 0] * S, R[:, 1] * S, 0.5 * S * (R[:, 0] - R[:, 1]) + t])
+    if not with_T:
+        return H / H[2, 2]
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, t / 1000.0
+    return H / H[2, 2], T
+
+
+def _synth_projector(H) -> BoardProjector:
+    p = rig_projector()
+    p._set_H(H, "synthetic camera", {})
+    return p
+
+
+def test_lattice_new_angle():
+    print("30. FK-independent 7x7 lattice: new camera angle, rolled 0/90/180/270, FK prior 54 px off and turned 3 deg",
+          flush=True)
+    from board_projector import detect_lattice, label_lattice, lattice_check, inner_corners_fr
+    S = 30.0
+    centre = np.array([4 * S, 4 * S, 0.0])
+    yaw = np.radians(25.0)
+    eye = centre + np.array([-150.0 * np.sin(yaw), 150.0 * np.cos(yaw), 340.0])   # beyond rank 8, 25 deg round
+    fr = inner_corners_fr()
+    rng = np.random.default_rng(30)
+    for roll in (0, 90, 180, 270):
+        p = _synth_projector(_look_at_H(eye, centre, S, roll))
+        img = SynthRig(p, seed=30 + roll).render(chess.Board(None), rng)
+        g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        truth = p._board_to_px(fr)
+        sq = float(np.median(np.linalg.norm(np.diff(truth.reshape(7, 7, 2), axis=1), axis=2)))
+        a = np.radians(3.0)
+        c0 = truth.mean(0)
+        prior = (truth - c0) @ np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]).T + c0 + np.array([45.0, -30.0])
+        off = float(np.median(np.linalg.norm(prior - truth, axis=1)))
+        c = detect_lattice(g)
+        good, m = lattice_check(c, p.intr) if c is not None else (False, {})
+        lab = label_lattice(c, p.intr, g, prior_uv=prior, side="black", square_mm=S) if good else {"ok": False}
+        d = np.linalg.norm(lab["px"] - truth, axis=1) if lab.get("ok") else np.full(49, np.inf)
+        err, med = float(d.max()), float(np.median(d))
+        info = lab.get("info", {})
+        check(good and lab["ok"] and med <= 0.15 and err <= 0.5 and info.get("right_handed") == 4
+              and info.get("chosen_by") == "fk_direction" and off > 0.4 * sq,
+              f"roll {roll:3d} deg: 49 corners, straight / cross ratio {m.get('cross_ratio_med_dev')} / H rms "
+              f"{m.get('homography_rms_px')} px; labels within {med:.3f} px (max {err:.3f}) of the truth (4 right-handed of 8 orderings, "
+              f"by {info.get('chosen_by')}) with the FK prior {off:.0f} px off (> 0.4 square = {0.4 * sq:.0f} px: the "
+              f"old FK match refused it)")
+        if roll == 0:
+            k180 = np.array([int(round((6 - k % 7) + 7 * (6 - k // 7))) for k in range(49)])
+            no_prior = label_lattice(c, p.intr, g, prior_uv=None, side="black", square_mm=S)
+            other = label_lattice(c, p.intr, g, prior_uv=None, side="white", square_mm=S)
+            flipped = label_lattice(c, p.intr, g, prior_uv=prior, side="black", square_mm=S, flip=True)
+            e_np = float(np.linalg.norm(no_prior["px"] - truth, axis=1).max())
+            e_ot = float(np.linalg.norm(other["px"] - truth[k180], axis=1).max())
+            e_fl = float(np.linalg.norm(flipped["px"] - truth[k180], axis=1).max())
+            check(no_prior["info"]["chosen_by"] == "camera_side" and e_np <= 0.5 and e_ot <= 0.5 and e_fl <= 0.5,
+                  f"no FK prior: the camera side decides (black: correct, {e_np:.3f} px; white: the half turn, "
+                  f"{e_ot:.3f} px); flip=True (the wizard's R key) takes the half turn ({e_fl:.3f} px)")
+            bad = c.copy()
+            bad[24] += np.float64([0.3 * sq, 0.0])
+            ok_bad, mb = lattice_check(bad, p.intr)
+            check(not ok_bad and mb["why"],
+                  f"one corner moved 0.3 square: refused ({mb['why'][:80]})")
+
+
+def test_start_orientation():
+    print("31. orientation from the starting pieces: 0 deg trains, 180 deg relabelled + retrained 64/64, 90 deg refused",
+          flush=True)
+    import contextlib
+    import io
+    from board_projector import inner_corners_fr
+    from square_classifier import infer_start_orientation, orient_and_calibrate, CalibrationMismatch
+    sc = _rig_scene()
+    rig = sc.rig
+    rng = np.random.default_rng(31)
+    empty = [rig.render(chess.Board(None), rng) for _ in range(3)]
+    start = [rig.render(chess.Board(), rng) for _ in range(4)]
+    with contextlib.redirect_stdout(io.StringIO()):
+        p0 = rig_projector()
+        clf0 = SquareClassifier()
+        clf0.calibrate_empty(empty, p0, locked={}, source="synthetic rig")
+        o0 = infer_start_orientation(clf0, start, p0)
+    check(o0["rotation"] == 0 and o0["white_on"] == "ranks 1-2",
+          f"correct labels: rotation {o0['rotation']}, White on {o0['white_on']} ({o0['scores']})")
+    p1 = rig_projector()
+    p1.relabel(180)
+    clf1 = SquareClassifier()
+    with contextlib.redirect_stdout(io.StringIO()):
+        clf1.calibrate_empty(empty, p1, locked={}, source="synthetic rig")
+        o1 = infer_start_orientation(clf1, start, p1)
+        oc = orient_and_calibrate(clf1, empty, start, p1)
+    res = clf1.classify(start[-1], p1)
+    acc = int(sum(s == CLASSES[y] for s, y in zip(res["states"], labels_from_board(chess.Board()))))
+    dH = float(np.abs(p1._board_to_px(inner_corners_fr()) - p0._board_to_px(inner_corners_fr())).max())
+    check(o1["rotation"] == 180 and oc["relabelled"] and dH < 1e-6 and acc == 64 and p1.orientation == p0.orientation
+          and clf1.base["orientation_check"]["rotation_found"] == 180,
+          f"labels a half turn off: inferred {o1['rotation']} deg -> relabelled back (corners {dH:.1e} px from the "
+          f"truth), empty baseline recomputed, trained: {acc}/64")
+    b90 = chess.Board(None)
+    for s, pc in chess.Board().piece_map().items():
+        b90.set_piece_at(chess.square(chess.square_rank(s), 7 - chess.square_file(s)), pc)
+    side = [rig.render(b90, rng) for _ in range(3)]
+    clf2 = SquareClassifier()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            clf2.calibrate_empty(empty, rig_projector(), locked={}, source="synthetic rig")
+            orient_and_calibrate(clf2, empty, side, rig_projector())
+        check(False, "pieces set up along the files were accepted")
+    except CalibrationMismatch as e:
+        check("DARK" in str(e) and "files" in str(e) and not clf2.trained,
+              f"pieces along the files: refused, nothing trained ({str(e)[:110]}...)")
+
+
+def test_pnp_session():
+    print("32. 49-corner PnP: T_base_board within 0.3 deg / 2 mm, FK 'pnp' projector within 1 px, soft gate", flush=True)
+    import tempfile
+    import board_calibration as bc
+    import chess_sim.config as Cfg
+    from board_projector import (plane_from_H, T_base_cam, inner_corners_fr, detect_lattice, label_lattice,
+                                 lattice_check)
+    S = 30.0
+    # a synthetic camera with an exactly known pose, placed like the real rig (over f 3.04, r 9.52, 330 mm up)
+    eye = np.array([(3.04 + 0.5) * S, (9.52 - 0.5) * S, 330.0])
+    H, T_cb = _look_at_H(eye, np.array([4 * S, 4 * S, 0.0]), S, with_T=True)
+    proj = _synth_projector(H)
+    handed = plane_from_H(H, S)[4]
+    R_cw, t_cw = proj.cam_pose(Q_CAP)
+    T_true = T_base_cam(R_cw, t_cw) @ T_cb
+    z_true = float((T_true @ np.array([4 * S / 1000, 4 * S / 1000, 0.0, 1.0]))[2])
+    rng = np.random.default_rng(32)
+    img = SynthRig(proj, seed=32).render(chess.Board(None), rng)
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    c = detect_lattice(g)
+    good, _ = lattice_check(c, proj.intr)
+    lab = label_lattice(c, proj.intr, g, prior_uv=proj._board_to_px(inner_corners_fr()), side="black", square_mm=S)
+    scene = SimpleNamespace(cfg=Cfg.DEFAULT_CONFIG)
+    s = bc.board_session_from_pnp(lab["px"], Q_CAP, proj.intr, S / 1000.0, z_true, scene, "black", R_cw, t_cw)
+    T = np.asarray(s["T_base_board"], float)
+    dR = np.degrees(np.arccos(np.clip((np.trace(T[:3, :3].T @ T_true[:3, :3]) - 1) / 2, -1, 1)))
+    dt = float(np.linalg.norm(T[:3, 3] - T_true[:3, 3]) * 1000)
+    check(handed and good and lab["ok"] and dR <= 0.3 and dt <= 2.0 and s["accepted"] and s["fk_model"] == "pnp"
+          and s["pnp_rms_px"] < 0.5,
+          f"PnP on the detected lattice: rms {s['pnp_rms_px']:.3f} px; T_base_board vs the rig truth {dR:.3f} deg, "
+          f"{dt:.2f} mm (z {s['pnp_board_z_mm']:.1f} mm, tilt {s['tilt_deg']:.1f} deg)")
+    pj = BoardProjector(q6=Q_CAP, size=RT, poses=bc.board_poses_doc(s), verbose=False)
+    e2 = float(np.linalg.norm(pj.fk_board_to_px(inner_corners_fr()) - proj._board_to_px(inner_corners_fr()), axis=1).max())
+    e3 = float(np.linalg.norm(pj.board_to_pixel(3.0, 3.0, 56.0) - proj.board_to_pixel(3.0, 3.0, 56.0)))
+    check(pj.fk_model == "pnp" and not pj.h_valid() and e2 <= 1.0 and e3 <= 1.0,
+          f"a projector from the session (FK only, no H): 49 corners within {e2:.2f} px, a 56 mm queen top within "
+          f"{e3:.2f} px of the rig")
+    noisy = lab["px"] + np.random.default_rng(5).normal(0, 5.0, lab["px"].shape)
+    sn = bc.board_session_from_pnp(noisy, Q_CAP, proj.intr, S / 1000.0, z_true, scene, "black", R_cw, t_cw)
+    sz = bc.board_session_from_pnp(lab["px"], Q_CAP, proj.intr, S / 1000.0, z_true + 0.040, scene, "black", R_cw, t_cw)
+    wn, wz = " | ".join(sn["warnings"]), " | ".join(sz["warnings"])
+    with tempfile.TemporaryDirectory() as td:
+        out = bc.write_board_poses(bc.board_poses_doc(sn), Path(td) / "board_poses.json")
+        back = json.loads(out.read_text())
+        left = sorted(p.name for p in Path(td).iterdir())
+    check(sn["accepted"] and "PnP reprojection rms" in wn and sz["accepted"] and "PnP puts the sheet at z" in wz
+          and "legacy 2D fit" in wz and back["sessions"]["0"]["accepted"] is True
+          and back["sessions"]["0"]["warnings"] == sn["warnings"] and left == ["board_poses.json"],
+          f"soft gate: 5 px corner noise (rms {sn['pnp_rms_px']:.1f} px) and board_height 40 mm off both written "
+          f"accepted with warnings, no --force ({wn[:60]}... | {wz[:60]}...); atomic write, no temp file left")
+
+
+def test_idle_recheck_startup():
+    print("33. idle re-check (a move below the motion wake) + read-0 start-up allowance (<= 4 px, >= 24 corners, >= 80 %)",
+          flush=True)
+    import contextlib
+    import io
+    import tempfile
+    from board_projector import GridRegistration, REGISTRATION
+    from game_state_tracker import free_corners, ParallaxModel
+    sc = _rig_scene()
+    clf, proj = sc.clfs["3d_column"], sc.proj
+    rng = np.random.default_rng(33)
+    b0 = chess.Board(FEN10)
+    b1 = b0.copy()
+    b1.push_san("Re1")
+    f0, f1 = sc.rig.render(b0, rng), sc.rig.render(b1, rng)
+
+    def run(idle, td):
+        tr = GameStateTracker(clf, proj, fen=FEN10, save_frames=True, log_dir=Path(td), parallax="auto",
+                              motion_thr=1e9, idle_recheck_s=idle)
+        evs, files = [], []
+        with contextlib.redirect_stdout(io.StringIO()):
+            for k in range(32):
+                ev = tr.observe(f0 if k < 6 else f1, 0.5 * k)
+                if ev is not None:
+                    evs.append((round(0.5 * k, 1), ev["type"], ev.get("san"), bool(ev.get("idle_recheck"))))
+                if k in (11, 31):
+                    files.append(sorted(p.name for p in Path(td).rglob("*") if p.is_file()))
+        log = (Path(td) / "events.jsonl").read_text().splitlines() if (Path(td) / "events.jsonl").exists() else []
+        return tr, evs, files, log
+
+    with tempfile.TemporaryDirectory() as td0, tempfile.TemporaryDirectory() as td1:
+        tr0, ev0, _, _ = run(0.0, td0)
+        tr1, ev1, files, log = run(1.5, td1)
+    mv = [e for e in ev1 if e[1] == "move"]
+    check(tr0.board.fen() == FEN10 and not any(e[1] == "move" for e in ev0),
+          f"--idle-recheck-sec 0: Rf1-e1 below the motion wake threshold is never read ({ev0})")
+    check(len(mv) == 1 and mv[0][2] == "Re1" and mv[0][3] and tr1.board.fen() == b1.fen(),
+          f"--idle-recheck-sec 1.5: exactly one move, read by the idle re-check ({ev1})")
+    check(files[0] == files[1] and len(ev1) == 2 and tr1.n_idle >= 5 and len(log) == len([ln for ln in log]),
+          f"10 s more of the still board: {tr1.n_idle} silent idle reads, no new event, no frame file "
+          f"({len(files[1])} files, {len(log)} log lines unchanged)")
+    # read-0 allowance
+    fs = sc.rig.render(chess.Board(), rng)
+    gs = cv2.cvtColor(fs, cv2.COLOR_BGR2GRAY)
+    idx = np.array(sorted(free_corners(chess.Board(), ParallaxModel.from_projector(proj))), int)
+    shift = np.float32([2.96, 0.0])
+    jit = np.random.default_rng(3).normal(0, 0.05, (49, 2)).astype(np.float32)
+
+    def table(sel, agree, d=shift):
+        r = np.random.default_rng(4)
+        return {int(k): (d + jit[k] if i < agree else np.float32(r.uniform(-6, 6, 2)) + np.float32([0, 9]))
+                for i, k in enumerate(sel)}
+
+    def first(sel, tab, warm=False):
+        reg = GridRegistration(proj)
+        if warm:
+            reg._subpix = _corner_table_subpix(reg, {int(k): jit[k] for k in sel})
+            reg.estimate(gs, sel)
+        reg._subpix = _corner_table_subpix(reg, tab)
+        return reg.estimate(gs, sel)
+
+    n = len(idx)
+    sel29 = idx[:29]
+    ra = first(sel29, table(sel29, 29))
+    rb = first(sel29, table(sel29, 29), warm=True)
+    rc = first(idx[:23], table(idx[:23], 23))
+    sel_f = idx[:min(n, 31)]
+    rd = first(sel_f, table(sel_f, 24))
+    re_ = first(sel29, table(sel29, 29, np.float32([4.5, 0.0])))
+    check(REGISTRATION["startup_max_px"] == 4.0 and ra["ok"] and ra.get("startup") and abs(ra["dx"] - 2.96) < 0.1,
+          f"read 0, 29/29 corners agree on +2.96 px (game_20261210_160625 start-up): applied (dx {ra['dx']:+.2f}, "
+          f"start-up allowance)")
+    check(not rb["ok"] and rb.get("jump") and not rc["ok"] and rc.get("jump") and not re_["ok"] and re_.get("jump")
+          and (len(sel_f) < 31 or (not rd["ok"] and rd.get("jump"))),
+          f"held: the same step on read 1 ({rb['reason'][:40]}), 23/23 corners ({rc['reason'][:40]}), "
+          f"24/{len(sel_f)} = {24 / len(sel_f):.0%} ({rd['reason'][:40]}), 4.5 px ({re_['reason'][:40]})")
+
+    def seq(sel, tabs):
+        reg = GridRegistration(proj)
+        out = []
+        for tab in tabs:
+            reg._subpix = _corner_table_subpix(reg, tab)
+            out.append(reg.estimate(gs, sel))
+        return out
+
+    back = np.float32([0.1, -0.6])               # 160625: the +3 px start-up offset went away after read 44
+    side = np.float32([0.0, 2.96])
+    sa = seq(sel29, [table(sel29, 29), table(sel29, 29), table(sel29, 29, back)])
+    sb = seq(sel29, [table(sel29, 29), table(sel29, 29, side)])
+    s23 = idx[:23]
+    sc_ = seq(s23, [table(s23, 23, np.float32([2.0, 0.0])), table(s23, 23, np.float32([4.0, 0.0])),
+                    table(s23, 23, back)])
+    check(sa[0]["ok"] and sa[1]["ok"] and sa[2]["ok"] and sa[2].get("toward_zero") and abs(sa[2]["dx"] - 0.1) < 0.1
+          and not sb[1]["ok"] and sb[1].get("jump") and sc_[0]["ok"] and sc_[1]["ok"] and not sc_[2]["ok"]
+          and sc_[2].get("jump"),
+          f"back toward zero: +2.96 -> ({back[0]:+.1f}, {back[1]:+.1f}) px on 29/29 corners applied on read 2 "
+          f"(dx {sa[2]['dx']:+.2f}); a sideways 4.2 px step held ({sb[1]['reason'][:30]}); +4 px -> back with 23 "
+          f"corners held ({sc_[2]['reason'][:30]})")
+    tr = GameStateTracker(clf, proj, fen=chess.STARTING_FEN, save_frames=False, parallax="auto")
+    with contextlib.redirect_stdout(io.StringIO()):
+        ev = tr.evaluate(_warp(fs, _T(3.0, 0.0)), 0.0)
+    rg = ev.get("registration") or {}
+    check(ev["type"] == "no_change" and rg.get("ok") and abs(rg.get("dx", 0) - 3.0) < 0.3,
+          f"tracker, first read with the camera 3.0 px off: drift applied on read 0 (dx {rg.get('dx')}, "
+          f"{rg.get('n')} corners), {ev['type']}")
+
+
+def test_photometric_anchor():
+    print("34. photometric anchor: slow light drift adapted (no lighting_changed), sudden drop still trips it, clean "
+          "empty hint", flush=True)
+    import contextlib
+    import io
+    sc = _rig_scene()
+    clf, proj = sc.clfs["3d_column"], sc.proj
+    rng = np.random.default_rng(34)
+    b = chess.Board()
+    raw = sc.rig.render(b, rng).astype(np.float32)
+
+    def lit(s):
+        return np.clip(raw * s + rng.normal(0, 2.0, raw.shape), 0, 255).astype(np.uint8)
+
+    ramp = np.linspace(1.0, 0.55, 19)
+
+    def run(adapt, gains):
+        tr = GameStateTracker(clf, proj, fen=b.fen(), save_frames=False, parallax="auto", photo_adapt=adapt)
+        with contextlib.redirect_stdout(io.StringIO()):
+            evs = [tr.evaluate(lit(g), float(i)) for i, g in enumerate(gains)]
+        return tr, evs
+
+    tra, eva = run(True, ramp)
+    trn, evn = run(False, ramp)
+    ka, kn = [e["type"] for e in eva], [e["type"] for e in evn]
+    first_n = next((float(ramp[i]) for i, k in enumerate(kn) if k == "lighting_changed"), None)
+    check("lighting_changed" not in ka and all(k == "no_change" for k in ka) and tra.anchor[0] < 0.8
+          and tra.board.fen() == b.fen(),
+          f"adaptive: light ramp x1.0 -> x0.55 over 19 reads: {sorted(set(ka))}, anchor gain "
+          f"{tra.anchor[0]:.3f} (event photometric {eva[-1]['photometric']})")
+    check(first_n is not None and trn.anchor == (1.0, 0.0),
+          f"--no-photo-adapt: lighting_changed from x{first_n} on (anchor fixed at {trn.anchor})")
+    trs, evs = run(True, [1.0, 0.55])
+    check([e["type"] for e in evs] == ["no_change", "lighting_changed"],
+          f"adaptive, sudden x1.0 -> x0.55: {[e['type'] for e in evs]}")
+    sq = chess.parse_square
+    tq = GameStateTracker(clf, proj, fen=sc.boards[1].fen(), save_frames=False, parallax="auto")
+    h = tq.clean_empty_hint()
+    n_empty = int((labels_from_board(sc.boards[1]) == 0).sum())
+    check(not h[sq("d2")] and h[sq("d4")] and h.sum() < n_empty and h.sum() >= 8,
+          f"clean_empty_hint after 12. Qxd3: d2 (under the queen) left out, d4 kept; {int(h.sum())} of {n_empty} "
+          f"empty squares fit the light")
+
+
+class _RigCap(FakeCamCtl):
+    """FakeCamCtl whose frames are SynthRig renders: brightness x exposure / 210 x light, optionally shifted;
+    `switch` = (read number, board) swaps the position mid-capture."""
+
+    def __init__(self, rig):
+        super().__init__()
+        self.rig, self.rng = rig, np.random.default_rng(35)
+        self.board, self.light, self.shift, self.n, self.switch = chess.Board(None), 1.0, (0.0, 0.0), 0, None
+        self._cache = {}
+
+    def grab(self):
+        return True
+
+    def read(self):
+        super().read()
+        self.n += 1
+        if self.switch is not None and self.n >= self.switch[0]:
+            self.board, self.switch = self.switch[1], None
+        key = self.board.board_fen()
+        if key not in self._cache:
+            self._cache[key] = self.rig.render(self.board, np.random.default_rng(len(self._cache)), noise=0.0)
+        img = self._cache[key].astype(np.float32) * (self.ctl["exposure_time_absolute"] / 210.0) * self.light
+        img = np.clip(img + self.rng.normal(0, 2.0, img.shape), 0, 255).astype(np.uint8)
+        if self.shift != (0.0, 0.0):
+            img = _warp(img, _T(*self.shift))
+        return True, img
+
+
+class _ScriptedUI:
+    def __init__(self, answers=(), keys=()):
+        self.answers, self.keys = list(answers), list(keys)
+        self.said, self.asked, self.shown = [], [], 0
+
+    def say(self, m):
+        self.said.append(str(m))
+
+    def ask(self, p):
+        self.asked.append(p)
+        a = self.answers.pop(0) if self.answers else "q"
+        return a() if callable(a) else a
+
+    def show(self, name, img):
+        self.shown += 1
+
+    def key(self, ms=30):
+        return self.keys.pop(0) if self.keys else "q"
+
+    def close(self):
+        pass
+
+
+class _MockArm:
+    def __init__(self, q):
+        self.q, self.log = np.asarray(q, float), []
+
+    def read_joints(self):
+        self.log.append("read")
+        return self.q.copy()
+
+    def lock_here(self):
+        self.log.append("lock")
+        return self.q.copy()
+
+    def release(self):
+        self.log.append("release")
+
+
+def _load_setup_board():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("setup_board", ROOT / "custom" / "scripts" / "setup_board.py")
+    if "setup_board" in sys.modules:
+        return sys.modules["setup_board"]
+    m = importlib.util.module_from_spec(spec)
+    sys.modules["setup_board"] = m                    # dataclasses resolve their module through sys.modules
+    try:
+        spec.loader.exec_module(m)
+    except BaseException:
+        sys.modules.pop("setup_board", None)
+        raise
+    return m
+
+
+def _sha(p: Path) -> str:
+    import hashlib
+    return hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).exists() else "missing"
+
+
+def test_setup_board():
+    print("35. setup_board.py (mock camera / arm / UI, temp config): abort writes nothing, full run 64/64, --reanchor",
+          flush=True)
+    import contextlib
+    import copy
+    import io
+    import shutil
+    import tempfile
+    import yaml
+    sb = _load_setup_board()
+    real = [cvn.BASELINE_JSON, cvn.BASELINE_NPZ, cvn.BOARD_POSES_JSON, cvn.POSES_YAML, common.CONFIG / "camera.yaml"]
+    sha_real = {p.name: _sha(p) for p in real}
+    proj0 = rig_projector()
+    rig = SynthRig(proj0, seed=35)
+    cap = _RigCap(rig)
+    tmp = Path(tempfile.mkdtemp(prefix="setup_board_test_"))
+    try:
+        poses = copy.deepcopy(POSES)
+        poses["sessions"]["0"]["nominal_square_mm"] = 30.0
+        (tmp / "board_poses.json").write_text(json.dumps(poses))
+        shutil.copy2(cvn.POSES_YAML, tmp / "poses.yaml")
+        shutil.copy2(common.CONFIG / "camera.yaml", tmp / "camera.yaml")
+        paths = sb.SetupPaths(tmp / "empty_board_baseline.json", tmp / "board_poses.json", tmp / "poses.yaml",
+                              tmp / "camera.yaml", tmp / "output")
+        sha0 = {p: _sha(p) for p in (paths.board_poses, paths.poses_yaml, paths.camera_yaml)}
+        cam_yaml0 = paths.camera_yaml.read_text().splitlines()
+        arm = _MockArm(Q_CAP)
+
+        def wizard(ui):
+            return sb.SetupWizard(sb.CvCamera(cap, "/dev/fake-uvc"), arm, ui, paths, size=RT, intr=proj0.intr,
+                                  sleep=lambda s: None, limit_check=lambda q: [])
+
+        no_e2 = chess.Board()
+        no_e2.remove_piece_at(chess.E2)
+
+        def start_then_lose_e2():
+            cap.board, cap.switch = chess.Board(), (cap.n + 7, no_e2)
+            return ""
+
+        def start():
+            cap.board = chess.Board()
+            return ""
+
+        with contextlib.ExitStack() as st:
+            for pt in _cam_patches(cap):
+                st.enter_context(pt)
+            buf = io.StringIO()
+            # a. the self-test fails (a pawn taken away after training) and the user aborts: nothing written
+            ui = _ScriptedUI(["", "", start_then_lose_e2, "q"], [None, "enter"])
+            wa = wizard(ui)
+            try:
+                with contextlib.redirect_stdout(buf):
+                    wa.run(keep_exposure=True)
+                aborted = False
+            except sb.SetupAbort:
+                aborted = True
+            st_line = next((m for m in ui.said if m.startswith("self-test")), "")
+            check(aborted and not paths.baseline.exists() and not paths.baseline.with_suffix(".npz").exists()
+                  and all(_sha(p) == h for p, h in sha0.items()) and (wa.run_dir / "selftest_1.jpg").exists()
+                  and "e2" in st_line and not list(tmp.glob("*.tmp")),
+                  f"self-test failed ({st_line[:60]}), Q: aborted, nothing written (baseline absent, board_poses / "
+                  f"poses / camera.yaml byte-identical)")
+            # b. full run: preview -> torque lock -> exposure sweep -> baseline -> 64/64 -> atomic writes
+            cap.board, cap.switch = chess.Board(None), None
+            arm.log.clear()
+            ui = _ScriptedUI(["", "", start], [None, "enter"])
+            wb = wizard(ui)
+            with contextlib.redirect_stdout(buf):
+                rep = wb.run()
+            ex = rep["exposure"]
+            e_best = ex["values"]["exposure_time_absolute"]
+            check(arm.log.count("lock") == 1 and "release" not in arm.log and 62.0 <= ex["stats"]["light_L"] <= 68.0
+                  and ex["stats"]["clip"] < 0.005 and rep["camera_controls"].get("verified") is True
+                  and 50 < e_best < 210 and len(ex["trials"]) >= 4,
+                  f"torque locked once at the preview (never released: {arm.log}); exposure sweep -> {e_best} (light L* "
+                  f"{ex['stats']['light_L']}, clipped {ex['stats']['clip'] * 100:.2f} %, {len(ex['trials'])} trials), "
+                  f"readback verified")
+            cam_yaml1 = paths.camera_yaml.read_text().splitlines()
+            vc = yaml.safe_load(paths.camera_yaml.read_text())["vision_controls"]
+            changed = [(a, b) for a, b in zip(cam_yaml0, cam_yaml1) if a != b]
+            comments0 = [ln for ln in cam_yaml0 if ln.strip().startswith("#")]
+            comments1 = [ln for ln in cam_yaml1 if ln.strip().startswith("#")]
+            check(vc["exposure_time_absolute"] == e_best and vc["mode"] == "fixed" and comments0 == comments1
+                  and len(cam_yaml0) == len(cam_yaml1) and all("exposure_time_absolute" in a for a, _ in changed),
+                  f"camera.yaml vision_controls updated in place: exposure {e_best}, {len(changed)} line(s) changed, "
+                  f"{len(comments1)} comment lines kept")
+            wp = yaml.safe_load(paths.poses_yaml.read_text())
+            orig = yaml.safe_load((wb.run_dir / "backup" / "poses.yaml").read_text())
+            check(np.allclose(wp["watch_pose"]["joints"], np.round(Q_CAP, 3)) and wp["motion"] == orig["motion"]
+                  and wp.get("verify_pose") == orig.get("verify_pose"),
+                  f"poses.yaml: watch_pose = the locked joints, motion / verify_pose kept")
+            with contextlib.redirect_stdout(buf):
+                clf = SquareClassifier.load(paths.baseline)
+            s0 = json.loads(paths.board_poses.read_text())["sessions"]["0"]
+            bk = sorted(p.name for p in (wb.run_dir / "backup").iterdir())
+            check(clf.trained and clf.mode == "3d_column" and clf.base.get("registration", {}).get("n") == 49
+                  and clf.base["projector"]["board_pose"].get("T_base_board") is not None
+                  and s0["method"] == "lattice_7x7_pnp" and s0["accepted"] is True and rep["self_test"]["correct"] == 64
+                  and bk == ["board_poses.json", "camera.yaml", "poses.yaml"] and not list(tmp.glob("*.tmp")),
+                  f"baseline (3d_column, 49-corner reference, PnP board pose) + board_poses.json ({s0['method']}, PnP "
+                  f"rms {s0['pnp_rms_px']} px) written atomically after self-test {rep['self_test']['correct']}/64; "
+                  f"backups {bk}")
+            # c. --reanchor: camera moved (+4, -2) px, light x0.9, joints +0.5 deg, pieces on the board
+            ref_old = clf.registration_ref(RT)
+            cap.board, cap.shift, cap.light = chess.Board(), (4.0, -2.0), 0.9
+            arm.q = Q_CAP + np.array([0.5, 0, 0, 0, 0, 0])
+            ui = _ScriptedUI([], [])
+            wc = wizard(ui)
+            with contextlib.redirect_stdout(buf):
+                rr = wc.reanchor()
+                clf2 = SquareClassifier.load(paths.baseline)
+            ra = clf2.base["reanchor"]
+            ref_new = clf2.registration_ref(RT)
+            dref = np.median(ref_new - ref_old, 0)
+            anc = clf2.base["photometric_anchor"]
+            s1 = json.loads(paths.board_poses.read_text())["sessions"]["0"]
+            wp = yaml.safe_load(paths.poses_yaml.read_text())
+            check(abs(ra["dx"] - 4.0) < 0.3 and abs(ra["dy"] + 2.0) < 0.3 and np.allclose(dref, [4.0, -2.0], atol=0.3)
+                  and 0.80 < anc[0] < 0.97 and s1["method"].startswith("reanchor_pnp") and s1["T_base_board"] != s0["T_base_board"]
+                  and np.allclose(wp["watch_pose"]["joints"], np.round(arm.q, 3)) and rr["self_test"]["correct"] == 64,
+                  f"re-anchored: image ({ra['dx']:+.2f}, {ra['dy']:+.2f}) px on {ra['n']} clear corners ({ra['model']}), "
+                  f"reference moved {np.round(dref, 2).tolist()} px, anchor {anc}, board pose {s1['method']}, "
+                  f"watch_pose updated (+0.5 deg), self-test 64/64")
+            import game_state_tracker as gst
+            proj2 = clf2.projector(q6=arm.q, size=RT)
+            fr = _median_frames([cap.read()[1] for _ in range(3)])
+            frm, reg = gst.register_frame(proj2, fr, chess.Board())
+            res = clf2.classify(frm, proj2)
+            acc = int(sum(s == CLASSES[y] for s, y in zip(res["states"], labels_from_board(chess.Board()))))
+            check(proj2.h_valid() and abs(reg["dx"]) < 0.5 and abs(reg["dy"]) < 0.5 and acc == 64 and res["photometric_ok"],
+                  f"the re-anchored baseline, reloaded: drift ({reg['dx']:+.2f}, {reg['dy']:+.2f}) px, {acc}/64, "
+                  f"photometric {res['photometric_raw']} vs anchor {res['photometric_anchor']}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    check({p.name: _sha(p) for p in real} == sha_real,
+          "custom/config (baseline json / npz, board_poses.json, poses.yaml, camera.yaml): sha256 unchanged")
+
+
+def _median_frames(frames):
+    return np.median(np.stack(frames), 0).astype(np.uint8)
+
+
 def upstream_status() -> str:
     import subprocess
     return subprocess.run(["git", "-C", str(ROOT / "upstream" / "so101-chess"), "status", "--porcelain"],
@@ -2535,6 +3118,12 @@ if __name__ == "__main__":
     test_torque_hold()
     test_move_to_watch()
     test_drift_consensus_clamp()
+    test_lattice_new_angle()
+    test_start_orientation()
+    test_pnp_session()
+    test_idle_recheck_startup()
+    test_photometric_anchor()
+    test_setup_board()
     print("6. upstream/so101-chess untouched", flush=True)
     check(upstream_status() == up0, f"git status unchanged ({upstream_status().strip() or 'clean'})")
     print("ALL PHASE 3 VISION TESTS PASSED")

@@ -62,9 +62,20 @@ Pipeline per frame:
      baseline / homography: square_classifier.py --pose verify_pose) -> watch_pose; per disputed square keep the
      higher-confidence view; accepted only if the fused reading resolves to a legal outcome, else 'unresolved'.
 
+  7. Self-healing reads: (a) idle re-check (--idle-recheck-sec, default 1.5 s; 0 = off): after a final read (move /
+     no_change / takeback) a still board is re-read every idle_recheck_s, so a move that stayed below the motion wake
+     threshold (a rank-1 move far from the camera) is still found; a plain no_change from it is silent (no frame, no
+     log). (b) Photometric anchor: the photometric fit uses only clean known-empty squares (clean_empty_hint: no
+     overhang, not an outlier / column-dirty last read); after clean final reads the anchor (expected gain / offset vs
+     the empty baseline) follows by EMA (alpha 0.2), and 'lighting_changed' is judged relative to it, so slow drift is
+     absorbed and a sudden change still trips it. One 'lighting_drift' note past 0.10 / 5 L* (re-anchor at a pause:
+     setup_board.py --reanchor); events carry 'photometric' {gain, offset, anchor, n_hint}. --no-photo-adapt = off.
+     (c) Drift registration's first read may step up to 4 px with >= 24 corners / 80 % agreeing (start-up offset).
+
 CLI (the arm sits at the watch pose with torque on; joints are read once, read-only, unless --no-serial):
   python custom/vision/game_state_tracker.py [--fen FEN] [--promotion q] [--no-serial] [--engine-prior] [--allow-motion]
-                                             [--no-register] [--release-torque]
+                                             [--no-register] [--idle-recheck-sec S] [--no-photo-adapt]
+                                             [--release-torque]
       keys: Q quit, U undo last move, P cycle promotion piece, R re-read the board now
       --allow-motion (typed MOVE): first a smooth move from the present pose into watch_pose (arm_motion
       move_to_watch); Tier-2 motion only if poses.yaml verify_pose is set. Torque: never released unless
@@ -89,11 +100,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common_vision as cvn  # noqa: E402
 from common_vision import common  # noqa: E402
 from square_classifier import (SquareClassifier, labels_from_board, draw_states, patch_delta, photometric_match,  # noqa: E402
-                               CLASSES)
+                               CLASSES, COL_GATE_FLOORS)
 from board_projector import (GridRegistration, corner_squares, inner_corners_fr,  # noqa: E402
                              REGISTRATION, H_JOINT_TOL_DEG as _H_TOL_DEFAULT)
 
 DIRTY = ("occluded", "lighting_changed")    # reads that put the tracker into the settle gate
+FINAL = ("move", "no_change", "takeback")    # a read that settled the board state (no re-read timer after it)
+# Slow lighting drift (Stage 2): the photometric anchor -- the (gain, offset) the current light is expected to show vs
+# the empty-board baseline -- follows clean final reads, so a slow change never trips 'lighting_changed' (which is
+# judged relative to the anchor), while a sudden one still does.
+PHOTO_ADAPT = {"alpha": 0.2,          # EMA weight of one clean read
+               "min_hint": 8,         # >= this many clean known-empty squares in the fit
+               "warn_gain": 0.10,     # one 'lighting_drift' note when the anchor moved this far from the baseline's ...
+               "warn_offset": 5.0}    # ... (gain ratio / offset L*): suggests setup_board.py --reanchor
+IDLE_RECHECK_S = 1.5                  # re-read a still board this often after a final read (0 = off)
 _OWN_ENGINE = object()                        # tier1(): use the tracker's own engine prior
 PROMO = {"q": chess.QUEEN, "r": chess.ROOK, "b": chess.BISHOP, "n": chess.KNIGHT}
 AR = np.arange(64)
@@ -926,8 +946,21 @@ class GameStateTracker:
                  settle_s: float = cvn.VISION_DEFAULTS["settle_s"],
                  settle_frames: int = cvn.VISION_DEFAULTS["settle_frames"],
                  settle_warn_s: float = cvn.VISION_DEFAULTS["settle_warn_s"], parallax="auto",
-                 register: bool = True):
+                 register: bool = True, idle_recheck_s: float = IDLE_RECHECK_S, photo_adapt: bool = True):
         self.clf, self.proj = classifier, projector
+        # idle re-check: a move too small / far for the motion wake (a rank-1 move seen from behind rank 8) is still
+        # read once the board has been still this long since the last read; a silent no_change otherwise
+        self.idle_recheck_s = max(0.0, float(idle_recheck_s or 0.0))
+        import inspect
+        try:                                     # a classifier without the anchor keyword (stubs): no adaptation
+            self._clf_anchor = "anchor" in inspect.signature(classifier.classify).parameters
+        except (TypeError, ValueError):
+            self._clf_anchor = False
+        self.photo_adapt = bool(photo_adapt) and self._clf_anchor
+        a0 = getattr(classifier, "anchor", (1.0, 0.0))
+        self.anchor0 = (float(a0[0]), float(a0[1]))         # the baseline's anchor
+        self.anchor = self.anchor0                           # adapted (photo_adapt)
+        self._drift_logged = False
         if isinstance(parallax, str) and parallax == "auto":    # height-aware model from the projector's geometry
             try:
                 parallax = ParallaxModel.from_projector(projector) if hasattr(projector, "camera_in_board") else None
@@ -1029,7 +1062,8 @@ class GameStateTracker:
         return m
 
     def observe(self, frame, t: float | None = None):
-        """Feed every camera frame. Returns an event dict when the board was read (else None)."""
+        """Feed every camera frame. Returns an event dict when the board was read (else None; a silent idle re-check
+        that found no change also returns None)."""
         t = time.monotonic() if t is None else t
         mot = self.motion(frame)
         if mot > self.motion_thr:
@@ -1049,10 +1083,18 @@ class GameStateTracker:
             return self._settle_probe(frame, t)
         due = self.need_eval or (self.last_eval_t is not None and t - self.last_eval_t >= self.reeval_s
                                  and self.last_event is not None
-                                 and self.last_event["type"] not in ("move", "no_change", "takeback"))
-        if still < self.stable_s or not due:
+                                 and self.last_event["type"] not in FINAL)
+        if still < self.stable_s:
             if self.need_eval:
                 self.status = f"still {still:.1f}/{self.stable_s:.1f} s"
+            return None
+        if not due:
+            # idle re-check: after a final read, a still board is re-read every idle_recheck_s (a move below the
+            # motion wake threshold); non-final events keep their reeval_s timer
+            if (self.idle_recheck_s > 0 and self.last_eval_t is not None and t - self.last_eval_t >= self.idle_recheck_s
+                    and (self.last_event is None or self.last_event["type"] in FINAL)):
+                ev = self.evaluate(frame, t, idle=True)
+                return None if ev.get("idle") else ev          # a silent idle no_change is not an event
             return None
         return self.evaluate(frame, t)
 
@@ -1097,12 +1139,59 @@ class GameStateTracker:
             print(f"NOTE: {msg}", flush=True)
             self._log("registration_drift", message=msg, dx=info["dx"], dy=info["dy"], n=info["n"], model=info["model"])
 
+    def clean_empty_hint(self) -> np.ndarray:
+        """(64,) squares known empty AND clean enough to fit the photometric model on: empty in the tracked board,
+        with nothing overhanging them (height-aware model: expected reading exactly 'empty'; geometry-free: the square
+        behind is empty), and not an outlier / column-dirty (col_med above the column gate floor) in the last read."""
+        hint = labels_from_board(self.board) == 0
+        if self.parallax is not None:
+            hint &= self.parallax.expected(self.board)[:, 1:].max(1) <= 0.0
+        else:
+            occ = ~hint
+            for sq in np.where(hint)[0]:
+                f = front_square(int(sq), self.orientation)
+                if f is not None and occ[f]:
+                    hint[sq] = False
+        prev = self.last_result
+        if prev is not None:
+            if prev.get("outlier") is not None:
+                hint &= ~np.asarray(prev["outlier"], bool)
+            C = prev.get("column")
+            if C is not None:
+                hint &= ~(np.nan_to_num(np.asarray(C, float)[:, 0], nan=0.0) > COL_GATE_FLOORS["col_med"])
+        return hint
+
+    def _adapt_anchor(self, ev: dict, res: dict, n_hint: int):
+        """EMA of the photometric anchor after a clean final read (see PHOTO_ADAPT); one 'lighting_drift' note."""
+        if not self.photo_adapt or ev["type"] not in FINAL or n_hint < PHOTO_ADAPT["min_hint"]:
+            return
+        a, b = (float(v) for v in res.get("photometric_raw", (np.nan, np.nan)))
+        if not (np.isfinite(a) and np.isfinite(b)):
+            return
+        al = PHOTO_ADAPT["alpha"]
+        self.anchor = ((1 - al) * self.anchor[0] + al * a, (1 - al) * self.anchor[1] + al * b)
+        dg = abs(self.anchor[0] / self.anchor0[0] - 1.0)
+        do = abs(self.anchor[1] - self.anchor0[1])
+        if not self._drift_logged and (dg > PHOTO_ADAPT["warn_gain"] or do > PHOTO_ADAPT["warn_offset"]):
+            self._drift_logged = True
+            msg = (f"the light drifted from the empty-board baseline (now L* x {self.anchor[0]:.3f} "
+                   f"{self.anchor[1]:+.1f}): adapting; at the next pause run custom/scripts/setup_board.py --reanchor "
+                   f"--fen '<current FEN>'")
+            print(f"NOTE: {msg}", flush=True)
+            self._log("lighting_drift", message=msg, anchor=[round(v, 4) for v in self.anchor],
+                      baseline_anchor=list(self.anchor0))
+
+    def _classify(self, frame, empty_hint):
+        if self._clf_anchor:
+            return self.clf.classify(frame, self.proj, empty_hint=empty_hint, anchor=self.anchor)
+        return self.clf.classify(frame, self.proj, empty_hint=empty_hint)
+
     def _read(self, frame, engine=_OWN_ENGINE):
         """register + classify + decide + Tier 1 -- no Tier 2, no FEN change, no logging.
         -> (res, delta, event, empty_hint)"""
-        empty_hint = labels_from_board(self.board) == 0
+        empty_hint = self.clean_empty_hint()
         frame, reg = self.register(frame)
-        res = self.clf.classify(frame, self.proj, empty_hint=empty_hint)
+        res = self._classify(frame, empty_hint)
         if reg is not None:
             res["registration"] = self.reg.summary()
         delta = self.patch_delta(res)
@@ -1174,12 +1263,23 @@ class GameStateTracker:
         self.settle_since, self.settle_t0, self.settle_n = t, None, 0
         self._log("settling", reason=kind, settle_s=self.settle_s, settle_frames=self.settle_frames)
 
-    def evaluate(self, frame, t: float | None = None) -> dict:
-        """Read the board now (no stability / settle gate) and apply a move if one is clearly explained."""
+    def evaluate(self, frame, t: float | None = None, idle: bool = False) -> dict:
+        """Read the board now (no stability / settle gate) and apply a move if one is clearly explained.
+        idle=True (observe()'s idle re-check of a still board): a plain 'no_change' is silent -- no frame saved, no
+        n_eval increment, nothing logged, last_event kept; anything else goes through the normal path."""
         self.last_eval_t = time.monotonic() if t is None else t
         self.need_eval = False
         epoch = self._proj_epoch
         res, delta, ev, empty_hint = self._read(frame)
+        if idle and ev["type"] == "no_change" and not ev.get("recovered"):
+            accepted, mask = self._reference_ok(ev, res)
+            if accepted and res.get("patch_L") is not None and self._proj_epoch == epoch:
+                self.ref_L, self.ref_fen = np.array(res["patch_L"], np.float32), self.board.fen()
+                self.ref_mask = mask
+            self._adapt_anchor(ev, res, int(np.sum(empty_hint)))
+            self.last_result = res
+            self.n_idle = getattr(self, "n_idle", 0) + 1
+            return dict(ev, fen=self.board.fen(), idle=True)
         self._registration_events(self.reg.last if self.reg is not None else None)
         if ev["type"] == "needs_verify":
             ev = self.tier2(ev, res, empty_hint, delta)
@@ -1195,6 +1295,12 @@ class GameStateTracker:
         ev.update(fen_before=fen_before, fen=self.board.fen(), gain=round(res["gain"], 3), ply=len(self.board.move_stack))
         if res.get("registration") is not None:
             ev["registration"] = res["registration"]
+        raw = res.get("photometric_raw") or [None, None]
+        ev["photometric"] = {"gain": raw[0], "offset": raw[1], "anchor": [round(v, 4) for v in self.anchor],
+                             "n_hint": int(np.sum(empty_hint))}
+        if idle:
+            ev["idle_recheck"] = True
+        self._adapt_anchor(ev, res, int(np.sum(empty_hint)))
         self.last_result, self.last_event = res, ev
         self.n_eval += 1
         tag = f" [{ev['recovered']}]" if ev.get("recovered") else ""
@@ -1317,7 +1423,7 @@ class GameStateTracker:
             g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
             self.reg.estimate(g, sorted(free))
             frame = self.reg.stabilise(frame)
-        res = self.clf.classify(frame, self.proj, empty_hint=labels_from_board(self.board) == 0)
+        res = self._classify(frame, self.clean_empty_hint())
         p = np.clip(res["probs"], 1e-4, 1)
         logp = np.log(p)
         none_lab = labels_from_board(self.board)
@@ -1443,7 +1549,8 @@ def run_live(args):
                           second_view=second, return_tol_deg=float(cvn.motion_cfg()["return_tol_deg"]),
                           settle_s=float(vcfg["settle_s"]), settle_frames=int(vcfg["settle_frames"]),
                           settle_warn_s=float(vcfg["settle_warn_s"]), parallax=None if args.no_parallax else "auto",
-                          register=not args.no_register)
+                          register=not args.no_register, idle_recheck_s=args.idle_recheck_sec,
+                          photo_adapt=not args.no_photo_adapt)
     tr._log("camera", **cvn.camera_controls_to_store(cam))
     tr._log("projection_check", kept_refined=bool(h_kept), watch_settle_err_deg=watch_err,
             **{k: v for k, v in h_info.items() if k != "registration"},
@@ -1456,8 +1563,8 @@ def run_live(args):
               f"({reg0.get('model') or 'none'} on {reg0.get('n', 0)} of {reg0.get('n_clear', 0)} clear corners; "
               f"reference: {'calibration corners' if tr.reg.ref_source == 'calibration' else 'PROJECTED corners'}"
               f"{'' if reg0['ok'] else '; NOT applied: ' + str(reg0.get('reason'))})", flush=True)
-    r0 = clf.classify(f0, proj, empty_hint=labels_from_board(tr.board) == 0)
-    ok0, msg0 = photometric_match(r0["photometric_raw"])
+    r0 = tr._classify(f0, tr.clean_empty_hint())
+    ok0, msg0 = photometric_match(r0["photometric_raw"], tr.anchor)
     tr._log("camera_check", photometric_raw=r0["photometric_raw"], ok=ok0)
     if not ok0:
         print(f"\n*** WARNING: camera brightness differs from the empty-board baseline: {msg0}\n    (hands off the board "
@@ -1528,7 +1635,7 @@ def run_replay(args):
     engine = StockfishPrior() if args.engine_prior else None
     tr = GameStateTracker(clf, proj, fen=args.fen or start.get("fen"), promotion=args.promotion, log_dir=od,
                           save_frames=False, engine=engine, parallax=None if args.no_parallax else "auto",
-                          register=not args.no_register)
+                          register=not args.no_register, photo_adapt=not args.no_photo_adapt)
     for r in rows:
         ev = tr.evaluate(cv2.imread(str(d / r["file"])), r["t"])
         rg = ev.get("registration")
@@ -1553,6 +1660,11 @@ def main():
     ap.add_argument("--no-parallax", action="store_true", help="geometry-free one-rank overhang rules instead of the "
                                                                "height-aware model (board.yaml piece_heights_mm)")
     ap.add_argument("--no-register", action="store_true", help="no camera-drift registration (comparison runs)")
+    ap.add_argument("--idle-recheck-sec", type=float, default=IDLE_RECHECK_S, metavar="S",
+                    help=f"re-read a still board every S seconds after a final read (catches a move below the motion "
+                         f"wake threshold; a plain 'no change' is silent). 0 = off (default {IDLE_RECHECK_S:g})")
+    ap.add_argument("--no-photo-adapt", action="store_true",
+                    help="keep the baseline's photometric anchor fixed (no slow lighting adaptation; comparison runs)")
     ap.add_argument("--release-torque", action="store_true",
                     help="disable follower torque at the end (default: never; the arm keeps holding its pose)")
     args = ap.parse_args()

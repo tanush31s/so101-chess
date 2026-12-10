@@ -11,12 +11,17 @@ Camera: hand-eye (custom/config/hand_eye.json) on the gripper FK at the follower
 offsets, with model kinematics (sim_overrides.solve_scene: the upstream author's offsets are zeroed).
 
 Projection modes
-  FK (default, refined=False)           board_poses.json + joints -> pixels.
+  FK (default, refined=False)           board_poses.json + joints -> pixels. A session with T_base_board (49-corner
+                                        solvePnP, board_calibration.py / setup_board.py) places the sheet with that
+                                        full 6-DoF pose; legacy sessions use the 2D fit above.
   refined (H set)                       a board-plane homography H: (f, r) -> UNDISTORTED normalised camera
                                         coordinates, then the lens model re-applies distortion (k1 = +0.20 here, so a
                                         raw-pixel homography would bend). Resolution-independent. Sources:
-      refine_with_corners(gray)         automatic 7x7 inner-corner detection (often fails on the designer sheet's
-                                        outlined squares -> clean fallback to FK)
+      refine_with_corners(gray)         the 7x7 inner corners, ordered FK-independently (lattice_7x7): detector rows /
+                                        columns must be straight with equal projective spacing (cross ratio 4/3); of
+                                        the 8 grid symmetries the board must be seen from above (handedness) with a1
+                                        dark (colour parity), and FK / the camera side only pick 0 vs 180 deg (no
+                                        distance gate, so FK may be any number of px off)
       refine_with_four_corners(px)      4 clicked outer corners (same order as Phase 2C: h8, a8, a1, h1 for black)
   H is only used while the joints stay within 0.3 deg of the pose it was measured at.
   3D (board_to_pixel(x, y, z_mm), camera_in_board()): points ABOVE the sheet (piece bodies). Refined: metric plane pose
@@ -57,6 +62,58 @@ def all_squares():
     return [(sq_name(f, r), f, r) for r in range(1, 9) for f in range(8)]
 
 
+def plane_from_H(H, square_mm: float):
+    """Metric board plane from a (f, r, 1) -> normalised-camera homography: (P0, Pf, Pr, n, handed) in mm, camera frame.
+    P0 + f * Pf + r * Pr is board (f, r) on the sheet, n the unit normal toward the camera. handed: the labelling is
+    right-handed seen from above (files x ranks = up, toward the camera); a mirrored grid ordering gives False."""
+    H = np.asarray(H, float) / H[2, 2]
+    lam = 0.5 * (np.linalg.norm(H[:, 0]) + np.linalg.norm(H[:, 1])) / float(square_mm)
+    Pf, Pr, P0 = H[:, 0] / lam, H[:, 1] / lam, H[:, 2] / lam
+    if P0[2] + 3.5 * Pf[2] + 4.5 * Pr[2] < 0:            # sign of H: the board lies in front of the camera
+        Pf, Pr, P0 = -Pf, -Pr, -P0
+    n = np.cross(Pf, Pr)
+    n /= np.linalg.norm(n)
+    c = P0 + 3.5 * Pf + 4.5 * Pr
+    handed = bool(n @ c < 0)
+    if n @ c > 0:                                        # up = toward the camera (origin)
+        n = -n
+    return P0, Pf, Pr, n, handed
+
+
+def rot_T(rot: int) -> np.ndarray:
+    """3x3 map of NEW board coordinates (f', r', 1) to the OLD ones for a relabelling turned by rot deg (0/90/180/270)
+    about the board centre (f 3.5, r 4.5): old - c = R(rot) (new - c)."""
+    k = int(rot) % 360
+    if k not in (0, 90, 180, 270):
+        raise ValueError(f"rotation {rot}: use 0, 90, 180 or 270")
+    a = np.radians(k)
+    R = np.round(np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]]))
+    c = np.array([3.5, 4.5])
+    T = np.eye(3)
+    T[:2, :2] = R
+    T[:2, 2] = c - R @ c
+    return T
+
+
+def board_frame_xyz(f, r, z_mm=0.0, square_mm: float = 30.0) -> np.ndarray:
+    """Board coordinates (f, r, z mm above the sheet) -> the metric board frame of T_cam_board / T_base_board (m):
+    origin at a1's outer corner, x along the files (a -> h), y along the ranks (1 -> 8), z up (toward the camera)."""
+    f, r, z = np.broadcast_arrays(np.asarray(f, float), np.asarray(r, float), np.asarray(z_mm, float))
+    S = float(square_mm) / 1000.0
+    return np.stack([(f + 0.5) * S, (r - 0.5) * S, z / 1000.0], -1)
+
+
+def T_board_rot(rot: int, square_mm: float = 30.0) -> np.ndarray:
+    """4x4 board-frame transform matching rot_T: new board-frame point -> old board-frame point."""
+    T2 = rot_T(rot)
+    S = float(square_mm) / 1000.0
+    T = np.eye(4)
+    T[:2, :2] = T2[:2, :2]
+    c = np.array([4.0 * S, 4.0 * S])                      # board centre in the board frame
+    T[:2, 3] = c - T2[:2, :2] @ c
+    return T
+
+
 class BoardProjector:
     _scene = None
     _gripper_pose = None
@@ -87,6 +144,13 @@ class BoardProjector:
             print(f"WARNING: board_poses.json was saved with --force and FAILED acceptance "
                   f"({'; '.join((p.get('acceptance') or {}).get('problems', [])) or 'see Phase 2C log'}): re-run Phase 2C",
                   flush=True)
+        if verbose and p.get("T_base_board") is not None and p.get("warnings"):
+            print(f"note: board_poses.json (49-corner PnP) was saved with warnings: {'; '.join(p['warnings'])}",
+                  flush=True)
+        # full 6-DoF sheet pose from the 49-corner PnP (FK model 'pnp'); legacy sessions: the 2D fit below
+        self.T_base_board = (np.asarray(p["T_base_board"], float).reshape(4, 4)
+                             if p.get("T_base_board") is not None else None)
+        self.fk_model = "pnp" if self.T_base_board is not None else "2d_fit"
         if verbose and "nominal_square_mm" in p and yaml_sq and abs(float(yaml_sq) - self.S * 1000.0) > 0.05:
             print(f"WARNING: board_poses.json was fitted for {self.S * 1000:.2f} mm squares but board.yaml says "
                   f"{float(yaml_sq):.2f} mm: re-run Phase 2C (custom/calibration/board_calibration.py)", flush=True)
@@ -117,6 +181,8 @@ class BoardProjector:
 
     # ------------------------------------------------------------------ board geometry
     def board_xy(self, f, r) -> np.ndarray:
+        if self.T_base_board is not None:
+            return self.board_point(f, r)[..., :2]
         f = np.asarray(f, float)
         r = np.asarray(r, float)
         if self.orientation == "white":
@@ -126,6 +192,10 @@ class BoardProjector:
         return ((nom - self.bc) * self.scale) @ self.R2.T + self.bc + self.dxy
 
     def board_point(self, f, r, z: float = 0.0) -> np.ndarray:
+        """World (robot base) point of board (f, r), z metres above the sheet."""
+        if self.T_base_board is not None:
+            P = board_frame_xyz(f, r, np.asarray(z, float) * 1000.0, self.S * 1000.0)
+            return P @ self.T_base_board[:3, :3].T + self.T_base_board[:3, 3]
         xy = self.board_xy(f, r)
         zz = np.full(xy.shape[:-1] + (1,), self.z + z)
         return np.concatenate([xy, zz], -1)
@@ -226,19 +296,14 @@ class BoardProjector:
         if cache is None or cache[0] != key:
             S_mm = self.S * 1000.0
             if key[0] == "H":
-                H = self.H / self.H[2, 2]
-                lam = 0.5 * (np.linalg.norm(H[:, 0]) + np.linalg.norm(H[:, 1])) / S_mm
-                Pf, Pr, P0 = H[:, 0] / lam, H[:, 1] / lam, H[:, 2] / lam
-                if P0[2] + 3.5 * Pf[2] + 4.5 * Pr[2] < 0:            # sign of H: the board lies in front of the camera
-                    Pf, Pr, P0 = -Pf, -Pr, -P0
-                n = np.cross(Pf, Pr)
-                n /= np.linalg.norm(n)
+                P0, Pf, Pr, n, _ = plane_from_H(self.H, S_mm)
             else:
                 def cam(f, r):
                     return (self.board_point(f, r) - self.t_cw) @ self.R_cw * 1000.0
                 P0 = cam(0.0, 0.0)
                 Pf, Pr = cam(1.0, 0.0) - P0, cam(0.0, 1.0) - P0
-                n = np.array([0.0, 0.0, 1.0]) @ self.R_cw                  # world up in the camera frame
+                up = self.T_base_board[:3, 2] if self.T_base_board is not None else np.array([0.0, 0.0, 1.0])
+                n = up @ self.R_cw                                         # sheet normal in the camera frame
             if n @ (P0 + 3.5 * Pf + 4.5 * Pr) > 0:                          # up = toward the camera (origin)
                 n = -n
             self._plane = (key, (P0, Pf, Pr, n))
@@ -323,43 +388,87 @@ class BoardProjector:
         self._warned_stale = False
         self._maps = {}
 
-    def refine_with_corners(self, gray) -> bool:
-        """Automatic refinement from the empty board's 7x7 inner corners. Never corrupts H: on < 40 corners it logs a
-        notice and keeps the current (FK or previously refined) projection."""
+    def lattice(self, gray, flip: bool = False, fast: bool = False) -> dict:
+        """The 49 inner corners of the frame, ordered FK-independently (detect_lattice + lattice_check +
+        label_lattice); FK only votes 0 vs 180 deg by direction. Nothing is applied. -> label_lattice() dict
+        (ok, px (49, 2) in inner_corners_fr order, H, info) with info.fk_vs_detected_rms_px."""
+        g = gray if gray.ndim == 2 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+        c = detect_lattice(g, fast=fast)
+        if c is None:
+            return {"ok": False, "reason": "7x7 inner corners not detected (board not empty / not fully in view?)",
+                    "info": {"auto_detect_corners": 0}}
+        good, metrics = lattice_check(c, self.intr)
+        if not good:
+            return {"ok": False, "reason": f"detected corners are not a regular 7x7 lattice ({metrics['why']})",
+                    "info": {"auto_detect_corners": 49, "lattice_check": metrics}}
+        prior = self.fk_board_to_px(inner_corners_fr())
+        lab = label_lattice(c, self.intr, g, prior_uv=prior, flip=flip, side=self.orientation,
+                            square_mm=self.S * 1000.0)
+        lab.setdefault("info", {}).update(auto_detect_corners=49, lattice_check=metrics)
+        if lab["ok"]:
+            lab["info"]["fk_vs_detected_rms_px"] = round(float(np.sqrt(((prior - lab["px"]) ** 2).sum(1).mean())), 2)
+        return lab
+
+    def refine_with_corners(self, gray, flip: bool = False) -> bool:
+        """Automatic refinement from the empty board's 7x7 inner corners, independent of how far FK is off (lattice()).
+        Never corrupts H: if the corners are not found / not a clean lattice / the labelling is undecided it logs a
+        notice and keeps the current (FK or previously refined) projection. flip: take the other 0 / 180 deg label."""
         if gray.ndim == 3:
             gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
         if gray.shape[::-1] != self.size:
             print(f"refine_with_corners: frame {gray.shape[1]}x{gray.shape[0]} != projector {self.size}: skipped", flush=True)
             return False
-        c = common.detect_board(gray, (7, 7))
-        n = 0 if c is None else len(c)
-        if n < 40:
-            print(f"7x7 auto-detect failed on this board (n={n}): keeping "
-                  f"{'refined' if self.refined else 'FK'} projection", flush=True)
-            self.refine_info = dict(self.refine_info, auto_detect_corners=n)
+        lab = self.lattice(gray, flip=flip)
+        if not lab["ok"]:
+            print(f"7x7 lattice not used ({lab['reason']}): keeping {'refined' if self.refined else 'FK'} projection",
+                  flush=True)
+            self.refine_info = dict(self.refine_info, auto_detect_corners=lab["info"].get("auto_detect_corners", 0))
             return False
-        fr_pred = np.array([(f + 0.5, r + 0.5) for r in range(1, 8) for f in range(7)], float)
-        uv_pred = self.fk_board_to_px(fr_pred)
-        d = np.linalg.norm(c[:, None, :] - uv_pred[None, :, :], axis=2)
-        nn = d.argmin(1)
-        sq_px = float(np.median(np.linalg.norm(np.diff(uv_pred[:7], axis=0), axis=1)))
-        good = (d[np.arange(len(c)), nn] < 0.4 * sq_px)
-        if len(set(nn[good])) < good.sum() or good.sum() < 40:
-            print(f"7x7 corners do not match the FK prediction uniquely ({int(good.sum())} matched): keeping FK", flush=True)
-            return False
-        src = fr_pred[nn[good]]
-        dst = self.intr.undistort_points(c[good])
-        H, inl = cv2.findHomography(src, dst, cv2.RANSAC, 2.0 / self.intr.K[0, 0])
-        if H is None or inl.sum() < 40:
-            print("homography fit failed: keeping FK", flush=True)
-            return False
-        fk_res = float(np.sqrt(((uv_pred[nn[good]] - c[good]) ** 2).sum(1).mean()))
-        self._set_H(H, "auto_7x7", {"auto_detect_corners": n, "inliers": int(inl.sum()), "fk_vs_detected_rms_px": fk_res})
-        rt = self._board_to_px(src) - c[good]
-        self.refine_info["roundtrip_rms_px"] = float(np.sqrt((rt ** 2).sum(1).mean()))
-        print(f"refined from {n} inner corners: FK was off by {fk_res:.2f} px rms; "
-              f"homography rms {self.refine_info['roundtrip_rms_px']:.2f} px", flush=True)
+        info = dict(lab["info"])
+        self._set_H(lab["H"], "lattice_7x7", info)
+        rt = self._board_to_px(inner_corners_fr()) - lab["px"]
+        self.refine_info["roundtrip_rms_px"] = round(float(np.sqrt((rt ** 2).sum(1).mean())), 3)
+        self.lattice_px = lab["px"]
+        for w in info.get("warnings", []):
+            print(f"WARNING: {w}", flush=True)
+        print(f"refined from the 49 inner corners (lattice, {info.get('chosen_by')}): FK was off by "
+              f"{info['fk_vs_detected_rms_px']:.2f} px rms; homography rms {self.refine_info['roundtrip_rms_px']:.2f} px",
+              flush=True)
         return True
+
+    def relabel(self, rot: int):
+        """Turn the board labelling by rot deg (0 / 90 / 180 / 270) about the centre: the square formerly at
+        rot_T(rot) @ (f', r') is called (f', r'). H, the PnP pose (T_base_board / T_cam_board) and, for 180, the
+        legacy 2D fit (orientation black <-> white is exactly a half turn) follow. Used when the starting pieces show
+        the lattice was labelled the wrong way round."""
+        rot = int(rot) % 360
+        if rot == 0:
+            return
+        T = rot_T(rot)
+        if self.H is not None:
+            self.H = self.H @ T
+            self.H /= self.H[2, 2]
+        pose = dict(self.pose)
+        S_mm = self.S * 1000.0
+        for k in ("T_base_board", "T_cam_board"):
+            if pose.get(k) is not None:
+                pose[k] = (np.asarray(pose[k], float).reshape(4, 4) @ T_board_rot(rot, S_mm)).round(9).tolist()
+        if rot == 180:
+            self.orientation = "white" if self.orientation == "black" else "black"
+            pose["orientation"] = self.orientation
+        elif self.T_base_board is None:
+            print(f"WARNING: relabel({rot}) leaves the legacy 2D board fit (FK) unrotated", flush=True)
+        pose["relabelled_deg"] = (int(pose.get("relabelled_deg", 0)) + rot) % 360
+        self.pose = pose
+        self.T_base_board = (np.asarray(pose["T_base_board"], float) if pose.get("T_base_board") is not None
+                             else None)
+        if getattr(self, "lattice_px", None) is not None:
+            k_old = np.array([int(round((fo - 0.5) + 7 * (ro - 1.5))) for fo, ro in
+                              (inner_corners_fr() @ T[:2, :2].T + T[:2, 2])])
+            self.lattice_px = np.asarray(self.lattice_px)[k_old]
+        self.refine_info = dict(self.refine_info, relabelled_deg=pose["relabelled_deg"])
+        self._maps, self._plane = {}, None
+        self._warned_stale = False
 
     def refine_with_four_corners(self, outer_px) -> dict:
         """Exact board-plane homography from the 4 clicked outer corners (Phase 2C order)."""
@@ -387,7 +496,8 @@ class BoardProjector:
     # ------------------------------------------------------------------ persistence
     def to_dict(self) -> dict:
         return {"q6": self.q6.tolist(), "size": list(self.size), "session": self.session,
-                "orientation": self.orientation, "refined": self.refined, "refine_source": self.refine_source,
+                "orientation": self.orientation, "fk_model": self.fk_model,
+                "refined": self.refined, "refine_source": self.refine_source,
                 "H": None if self.H is None else self.H.tolist(),
                 "H_q6": None if self.H_q6 is None else self.H_q6.tolist(),
                 "refine_info": self.refine_info, "H_maps": "board (f, r, 1) -> undistorted normalised camera coords",
@@ -435,6 +545,226 @@ class BoardProjector:
         return vis
 
 
+# --------------------------------------------------------------------------- FK-independent 7x7 lattice + PnP
+# The old auto_7x7 refinement matched each detected corner to the nearest FK-predicted corner within 0.4 square
+# (~17-22 px). FK + hand-eye are 22-26 px off on this rig, so it never fired and every calibration needed clicks.
+# The detector already returns a 7x7 grid; what it cannot know is which of the grid's 8 symmetries is (f, r).
+# Seen from above (handedness) with a1 dark (colour parity) leaves 0 vs 180 deg, and only that coarse choice uses FK
+# (the direction of two board vectors, any number of px off) or the camera side (board.yaml orientation). The
+# starting pieces settle it for good (square_classifier.infer_start_orientation).
+LATTICE = {
+    "line_tol": 0.05,         # rms distance of a detector row / column from its straight line, in units of its spacing
+    "cr_med_tol": 0.04,       # |median cross ratio - 4/3| of 4 consecutive corners (equal spacing in perspective)
+    "cr_max_tol": 0.15,       # ... any single 4-corner window
+    "h_rms_px": 1.5,          # board-plane homography round trip over the 49 corners (pixels)
+    "parity_min": 6.0,        # light minus dark square centres (median grey, 0..255) to accept the colour parity
+    "prior_min": 0.5,         # FK direction vote decisive above this mean cosine (two half-turned labels: +-s)
+    "side_min_sq": 1.0,       # camera-side vote decisive when the camera foot is > this many ranks from the centre
+}
+CROSS_RATIO_EQUAL = 4.0 / 3.0
+_LIGHT64 = np.array([(f + r) % 2 == 0 for _, f, r in all_squares()])     # h1 light, a1 dark
+
+
+def detect_lattice(gray, fast: bool = False):
+    """The 49 inner corners in DETECTOR order (7 rows of 7, row-major) or None: the classic detector on the 0.5x image,
+    then at full resolution (findChessboardCornersSB is not used: it segfaulted on live frames upstream)."""
+    g = gray if gray.ndim == 2 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    for scale in ((0.5,) if fast else (0.5, 1.0)):
+        try:
+            c = common.detect_board(g, (7, 7), scale=scale, fast=fast)
+        except cv2.error:
+            c = None
+        if c is not None and len(c) == 49 and np.isfinite(c).all():
+            return c.astype(np.float64)
+    return None
+
+
+def lattice_check(px, intr, cfg: dict | None = None) -> tuple:
+    """Is this a regular 7x7 lattice of one plane? In undistorted coordinates every detector row and column must be a
+    straight line, monotonic, with projectively equal spacing (cross ratio of any 4 consecutive corners = 4/3), and one
+    homography must explain all 49. Pure 2D: no FK, no labelling. -> (ok, metrics incl. 'why')."""
+    c = {**LATTICE, **(cfg or {})}
+    px = np.asarray(px, float).reshape(49, 2)
+    und = intr.undistort_points(px).reshape(7, 7, 2)
+    dev, crs, monotonic = [], [], True
+    for p in [und[i] for i in range(7)] + [und[:, j] for j in range(7)]:
+        m = p.mean(0)
+        _, _, vt = np.linalg.svd(p - m)
+        t, e = (p - m) @ vt[0], (p - m) @ vt[1]
+        step = np.diff(t)
+        if not (np.all(step > 0) or np.all(step < 0)):
+            monotonic = False
+        sp = float(np.abs(step).mean())
+        dev.append(float(np.sqrt((e ** 2).mean())) / max(sp, 1e-12))
+        for k in range(4):
+            t0, t1, t2, t3 = t[k:k + 4]
+            den = (t2 - t1) * (t3 - t0)
+            crs.append(((t2 - t0) * (t3 - t1)) / den if abs(den) > 1e-15 else np.inf)
+    crd = np.abs(np.asarray(crs) - CROSS_RATIO_EQUAL)
+    grid = np.array([(j, i) for i in range(7) for j in range(7)], float)
+    H, _ = cv2.findHomography(grid, und.reshape(-1, 2), 0)
+    h_rms = float("inf")
+    if H is not None:
+        hom = np.column_stack([grid, np.ones(49)]) @ H.T
+        uv = intr.project(np.column_stack([hom[:, :2] / hom[:, 2:3], np.ones(49)]))
+        h_rms = float(np.sqrt(((uv - px) ** 2).sum(1).mean()))
+    m = {"line_dev_max": round(max(dev), 4), "cross_ratio_med_dev": round(float(np.median(crd)), 4),
+         "cross_ratio_max_dev": round(float(crd.max()), 4), "homography_rms_px": round(h_rms, 3),
+         "monotonic": monotonic}
+    why = []
+    if not monotonic:
+        why.append("a row / column folds back")
+    if m["line_dev_max"] > c["line_tol"]:
+        why.append(f"row / column not straight ({m['line_dev_max']:.3f} > {c['line_tol']} spacing)")
+    if m["cross_ratio_med_dev"] > c["cr_med_tol"] or m["cross_ratio_max_dev"] > c["cr_max_tol"]:
+        why.append(f"uneven spacing (cross ratio off 4/3 by median {m['cross_ratio_med_dev']:.3f}, "
+                   f"max {m['cross_ratio_max_dev']:.3f})")
+    if not h_rms <= c["h_rms_px"]:
+        why.append(f"not one plane (homography rms {h_rms:.2f} px > {c['h_rms_px']})")
+    m["why"] = "; ".join(why) or None
+    return not why, m
+
+
+def square_grey(gray, intr, H, n: int = 5, half: float = 0.22) -> np.ndarray:
+    """(64,) median grey of the central +-half square of every square (python-chess order) through the board-plane
+    homography H; NaN where it falls outside the frame."""
+    g = gray if gray.ndim == 2 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    off = np.linspace(-half, half, n)
+    dx, dy = [a.ravel() for a in np.meshgrid(off, off)]
+    pts = np.concatenate([np.column_stack([f + dx, r + dy]) for _, f, r in all_squares()])
+    hom = np.column_stack([pts, np.ones(len(pts))]) @ np.asarray(H, float).T
+    uv = intr.project(np.column_stack([hom[:, :2] / hom[:, 2:3], np.ones(len(pts))])).astype(np.float32)
+    h, w = g.shape[:2]
+    val = cv2.remap(g.astype(np.float32), uv[:, 0].reshape(1, -1).copy(), uv[:, 1].reshape(1, -1).copy(),
+                    cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).ravel()
+    inside = (uv[:, 0] >= 0) & (uv[:, 0] <= w - 1) & (uv[:, 1] >= 0) & (uv[:, 1] <= h - 1)
+    val[~inside] = np.nan
+    val = val.reshape(64, -1)
+    out = np.full(64, np.nan)
+    for i in range(64):
+        v = val[i][np.isfinite(val[i])]
+        if len(v) >= max(3, val.shape[1] // 3):
+            out[i] = float(np.median(v))
+    return out
+
+
+def label_lattice(px, intr, gray, prior_uv=None, flip: bool = False, side: str = "black",
+                  square_mm: float = 30.0, cfg: dict | None = None) -> dict:
+    """Order detector corners into board labels. Of the 8 grid symmetries keep those seen from above (handedness of
+    the plane decomposition), then those with a1 dark (median grey of light minus dark squares >= parity_min); the
+    remaining two differ by a half turn and are chosen by (1) the direction of the FK prediction prior_uv (two board
+    vectors, cosine; no distance gate), else (2) the camera side (board.yaml orientation: black = camera beyond rank 8).
+    flip takes the other one (the setup wizard's R key). -> {ok, px (49, 2) in inner_corners_fr order, H, info} or
+    {ok False, reason, info}."""
+    c = {**LATTICE, **(cfg or {})}
+    px = np.asarray(px, float).reshape(49, 2)
+    g = gray if gray.ndim == 2 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    fr = inner_corners_fr()
+    cands = []
+    for perm in common.grid_orderings((7, 7)):
+        o = px[np.asarray(perm).ravel()]
+        H, _ = cv2.findHomography(fr, intr.undistort_points(o), 0)
+        if H is None:
+            continue
+        P0, Pf, Pr, n, handed = plane_from_H(H, square_mm)
+        if not handed:
+            continue
+        L = square_grey(g, intr, H)
+        parity = float(np.nanmedian(L[_LIGHT64]) - np.nanmedian(L[~_LIGHT64]))
+        fc, rc, hc = np.linalg.solve(np.column_stack([Pf, Pr, n]), -P0)
+        cands.append({"px": o, "H": H / H[2, 2], "parity": parity, "cam": (float(fc), float(rc), float(hc))})
+    info = {"right_handed": len(cands), "parity": [round(k["parity"], 1) for k in cands]}
+    if len(cands) != 4:
+        return {"ok": False, "reason": f"{len(cands)} right-handed grid orderings (expected 4)", "info": info}
+    good = [k for k in cands if k["parity"] >= c["parity_min"]]
+    if len(good) != 2:
+        return {"ok": False, "reason": f"colour parity undecided (light - dark grey {info['parity']}; needs one "
+                                       f"half-turn pair >= {c['parity_min']})", "info": info}
+    votes, warnings = {}, []
+    if prior_uv is not None:
+        P = np.asarray(prior_uv, float).reshape(49, 2)
+
+        def dirscore(o):
+            s = []
+            for a, b in ((0, 48), (0, 6), (0, 42)):
+                v1, v2 = o[b] - o[a], P[b] - P[a]
+                s.append(float(v1 @ v2) / (np.linalg.norm(v1) * np.linalg.norm(v2) + 1e-9))
+            return float(np.mean(s))
+        sc = [dirscore(k["px"]) for k in good]
+        info["fk_direction"] = [round(s, 3) for s in sc]
+        if max(abs(s) for s in sc) >= c["prior_min"]:
+            votes["fk_direction"] = int(np.argmax(sc))
+    beyond = [k["cam"][1] - 4.5 for k in good]                   # camera foot, ranks past the centre
+    info["camera_rank"] = [round(k["cam"][1], 2) for k in good]
+    want_high = str(side).lower() != "white"
+    if max(abs(b) for b in beyond) >= c["side_min_sq"]:
+        votes["camera_side"] = int(np.argmax(beyond) if want_high else np.argmin(beyond))
+    if "fk_direction" in votes and "camera_side" in votes and votes["fk_direction"] != votes["camera_side"]:
+        warnings.append(f"FK direction and the camera side ({side}) disagree on the 0/180 deg label: using FK; the "
+                        f"starting pieces will decide (setup_board.py / --calibrate-start)")
+    if "fk_direction" in votes:
+        choice, by = votes["fk_direction"], "fk_direction"
+    elif "camera_side" in votes:
+        choice, by = votes["camera_side"], "camera_side"
+    else:
+        choice, by = int(np.argmax(beyond) if want_high else np.argmin(beyond)), "undecided"
+        warnings.append("0/180 deg label undecided (no FK direction, camera above the centre): the starting pieces "
+                        "will decide")
+    if flip:
+        choice, by = 1 - choice, by + "+flip"
+    k = good[choice]
+    info.update(chosen_by=by, votes=votes, camera_in_board=[round(v, 2) for v in k["cam"]], warnings=warnings,
+                parity_chosen=round(k["parity"], 1))
+    return {"ok": True, "px": k["px"], "H": k["H"], "info": info}
+
+
+def pnp_board_pose(px, intr, square_mm: float = 30.0, idx=None) -> dict:
+    """T_cam_board (4x4, m; board frame of board_frame_xyz) of the sheet from labelled inner corners px (49 x 2 in
+    inner_corners_fr order; NaN rows / idx select a subset). IPPE + Levenberg-Marquardt on undistorted coordinates.
+    -> {T_cam_board, rms_px, max_px, n}. Raises ValueError for < 6 corners or a mirrored labelling."""
+    px = np.asarray(px, float).reshape(49, 2)
+    if idx is None:
+        idx = np.where(np.isfinite(px).all(1))[0]
+    idx = np.asarray(idx, int)
+    if len(idx) < 6:
+        raise ValueError(f"PnP needs >= 6 corners ({len(idx)})")
+    return pnp_from_points(px[idx], inner_corners_fr()[idx], intr, square_mm)
+
+
+def pnp_from_points(px, fr, intr, square_mm: float = 30.0) -> dict:
+    """pnp_board_pose for any >= 4 sheet points of known board coordinates fr (e.g. 4 clicked outer corners)."""
+    px = np.asarray(px, float).reshape(-1, 2)
+    fr = np.asarray(fr, float).reshape(-1, 2)
+    if len(px) < 4:
+        raise ValueError(f"PnP needs >= 4 points ({len(px)})")
+    obj = board_frame_xyz(fr[:, 0], fr[:, 1], 0.0, square_mm).astype(np.float64)
+    und = intr.undistort_points(px).reshape(-1, 1, 2)
+    K, D = np.eye(3), np.zeros(5)
+    ok, rvec, tvec = cv2.solvePnP(obj, und, K, D, flags=cv2.SOLVEPNP_IPPE)
+    if not ok:
+        ok, rvec, tvec = cv2.solvePnP(obj, und, K, D, flags=cv2.SOLVEPNP_ITERATIVE)
+    if not ok:
+        raise ValueError("solvePnP failed")
+    rvec, tvec = cv2.solvePnPRefineLM(obj, und, K, D, rvec, tvec)
+    R = cv2.Rodrigues(rvec)[0]
+    t = tvec.ravel()
+    if R[:, 2] @ t >= 0:
+        raise ValueError("PnP: the board's up axis points away from the camera (mirrored labelling)")
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, t
+    uv = intr.project(obj @ R.T + t)
+    err = np.linalg.norm(uv - px, axis=1)
+    return {"T_cam_board": T, "rms_px": float(np.sqrt((err ** 2).mean())), "max_px": float(err.max()),
+            "n": int(len(px))}
+
+
+def T_base_cam(R_cw, t_cw) -> np.ndarray:
+    """4x4 camera -> robot base (world) from BoardProjector.cam_pose / board_calibration.cam_pose_world_exact."""
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = np.asarray(R_cw, float), np.asarray(t_cw, float).ravel()
+    return T
+
+
 # --------------------------------------------------------------------------- live drift registration
 # The wrist camera creeps while the arm holds the watch pose: game_20261210_141147 drifted +0.8 -> +5.8 px over one game
 # (~0.5 deg of joint creep; the paper edge, table and floor all moved together). Everything calibrated at the watch pose
@@ -460,6 +790,14 @@ REGISTRATION = {
     "affine_gain_px": 0.15,  # ... and used only if it lowers the rms by >= this vs translation (no fitted noise)
     "max_step_px": 2.5,      # an update moves the drift by at most this per read (from (0, 0) at the first read):
     #                          creep (0.5 -> 5.7 px over a game) is tracked, a sudden multi-px lock is ignored
+    "startup_max_px": 4.0,   # read 0 only (first estimate after reset): up to this step when the consensus is strong,
+    "startup_min_inliers": 24,  # ... >= this many agreeing corners
+    "startup_min_frac": 0.80,   # ... and >= this fraction of the clear corners (game_20261210_160625 started at
+    #                             +3.0 px on 29/29 corners and ran 44 reads uncorrected under the 2.5 px clamp)
+    # The same strong consensus also lets a later read step BACK toward the calibration zero by up to startup_max_px
+    # (the step must bring the drift >= half its length closer to (0, 0)): in 160625 the +3 px offset went away after
+    # read 44, and with the read-0 allowance alone the tracker then held a stale +3 px for the rest of the game.
+    # Steps away from zero (or sideways) keep the 2.5 px clamp.
     "jump_report_n": 3,      # the same ignored jump on this many consecutive reads is reported (never applied)
     "deadband_px": 0.25,     # stabilise() leaves the frame untouched below this displacement (no resampling blur)
     "warn_px": 3.0,          # tracker warns once above this
@@ -580,6 +918,7 @@ class GridRegistration:
         self.M = np.float32([[1, 0, 0], [0, 1, 0]])
         self.have = False
         self.lost = False
+        self.reads = 0                  # estimate() calls since reset(); read 0 gets the start-up allowance
         self._pending = None            # (shift, count) of an ignored jump: reported after jump_report_n agreeing reads
         self._rearm = False             # next estimate: wide window, step up to max_px (the arm was moved on purpose)
         self.last: dict = {"ok": False, "dx": 0.0, "dy": 0.0, "model": None, "n": 0, "reason": "no estimate yet"}
@@ -606,12 +945,16 @@ class GridRegistration:
     def estimate(self, gray, idx) -> dict:
         """Update the estimate from the corners `idx` (indices into inner_corners_fr). An update needs >= min_inliers
         corners agreeing within inlier_px AND >= min_inlier_frac of the clear corners measured, and may move the drift
-        by at most max_step_px (max_px after rearm()). Anything else keeps the previous accepted drift (ok False,
+        by at most max_step_px (max_px after rearm(); startup_max_px on read 0 when >= startup_min_inliers corners and
+        >= startup_min_frac agree: a real start-up offset, and with the same consensus on a later read when the step goes
+        back toward the calibration zero by >= half its length). Anything else keeps the previous accepted drift (ok False,
         reason set; jump / jump_px / jump_persistent for an ignored step). Returns the summary dict (also .last)."""
         c = self.cfg
         g = gray if gray.ndim == 2 else cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
         idx = np.array(sorted({int(i) for i in idx if self.ref_ok[int(i)]}), int)
         rearm = self._rearm
+        first = self.reads == 0
+        self.reads += 1
         need = int(c["min_inliers"])
         out = {"ok": False, "n_clear": int(len(idx)), "n": 0, "model": None, "ref": self.ref_source}
 
@@ -663,6 +1006,14 @@ class GridRegistration:
         out.update(n=n_in, model=model, rms=round(rms, 3))
         step = float(np.linalg.norm(new - old))
         limit = float(c["max_px"] if rearm else c["max_step_px"])
+        strong = n_in >= int(c["startup_min_inliers"]) and frac >= float(c["startup_min_frac"])
+        if not rearm and strong and float(c["startup_max_px"]) > limit:
+            if first:
+                limit = float(c["startup_max_px"])  # read 0 with strong consensus: a real start-up offset
+                out["startup"] = True
+            elif float(np.linalg.norm(old)) - float(np.linalg.norm(new)) >= 0.5 * step:
+                limit = float(c["startup_max_px"])  # back toward the calibration zero (an offset that went away)
+                out["toward_zero"] = True
         if step > limit:            # never applied: a real step needs rearm() (deliberate move) or recalibration
             p = self._pending
             n_agree = p[1] + 1 if p is not None and np.linalg.norm(new - p[0]) <= c["inlier_px"] else 1

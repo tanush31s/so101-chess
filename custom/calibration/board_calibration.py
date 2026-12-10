@@ -1,11 +1,18 @@
 """Phase 2C — Board Pose Calibration (Linux-adapted, custom/config/board_poses.json).
 
-Clicks the 4 outer corners of the 8x8 playing grid (clockwise from bottom-left: h8, a8, a1, h1 for Black-facing),
-projects them onto the board plane z = board_height_mm (board.yaml; 0.0 mm floor sheet) via calibrated Intrinsics (Phase 2A) +
-Hand-Eye (Phase 2B), fits exact 2D pose (dx, dy, yaw_deg) + independent (scale_rank, scale_file) so non-square
-designer sheets align to < 1 mm across all 64 squares, and writes custom/config/board_poses.json.
+Default (automatic, EMPTY board): the 49 inner corners of the 8x8 grid are found and ordered independently of FK
+(board_projector.detect_lattice / lattice_check / label_lattice: straight rows, cross ratio 4/3, seen from above, a1
+dark; FK and the camera side only vote 0 vs 180 deg). solvePnP on the 49 corners gives the sheet pose in the camera,
+T_cam_board, and with the hand-eye + FK camera pose at the capture joints T_base_board, the full 6-DoF sheet pose that
+BoardProjector uses ('pnp' FK model). The legacy 2D fit (dx, dy, yaw_deg, scale_rank, scale_file at z =
+board_height_mm) is kept for upstream readers.
+--click (or when the lattice is not found): click the 4 outer corners clockwise from bottom-left (h8, a8, a1, h1 for
+Black-facing); the same session is built from those 4 points.
+Soft gate: the session is always written (accepted: true). PnP rms > 5 px, a sheet height > 10 mm off board.yaml, the
+legacy scale / residual checks and an orientation mismatch are printed and stored as `warnings`. --force is a no-op.
 
 Usage:
+    PYTHONPATH=upstream/so101-chess:custom python custom/calibration/board_calibration.py [--save-watch-pose] [--flip]
     PYTHONPATH=upstream/so101-chess:custom python custom/calibration/board_calibration.py --click
     PYTHONPATH=upstream/so101-chess:custom python custom/calibration/board_calibration.py --reclick custom/calibration/output/board_<timestamp>
 """
@@ -271,6 +278,218 @@ def fit_board_from_four_corners(clicked_px: np.ndarray, intr: common.Intrinsics,
     }
 
 
+PNP_RMS_WARN_PX = 5.0     # soft gate: a PnP reprojection rms above this is stored as a warning (never blocks)
+Z_WARN_MM = 10.0          # PnP sheet height vs board.yaml board_height_mm
+TILT_WARN_DEG = 5.0       # PnP sheet normal vs the base z axis
+
+
+def _vision_import(name: str):
+    """Import a custom/vision module (board_projector / common_vision) from this calibration script."""
+    vdir = str(Path(__file__).resolve().parents[1] / "vision")
+    if vdir not in sys.path:
+        sys.path.insert(0, vdir)
+    import importlib
+    return importlib.import_module(name)
+
+
+def legacy_nom(fr, square_m: float, orientation: str, gap: float) -> np.ndarray:
+    """Upstream nominal board XY (targets.Projector.board_xyz) of board coordinates fr (N, 2) = (f, r)."""
+    fr = np.asarray(fr, float).reshape(-1, 2)
+    f, r = fr[:, 0], fr[:, 1]
+    if orientation == "white":
+        return np.column_stack([gap + (r - 0.5) * square_m, (3.5 - f) * square_m])
+    return np.column_stack([gap + (8.5 - r) * square_m, (f - 3.5) * square_m])
+
+
+def ray_plane_points(px, intr: common.Intrinsics, R_cw: np.ndarray, t_cw: np.ndarray, z_m: float) -> np.ndarray:
+    """World points where the camera rays through pixels px meet the plane z = z_m."""
+    und = intr.undistort_points(np.asarray(px, float).reshape(-1, 2))
+    rays_w = np.column_stack([und, np.ones(len(und))]) @ R_cw.T
+    if np.any(rays_w[:, 2] >= -0.05):
+        raise RuntimeError(f"Camera is not looking downward at the table (ray_z={rays_w[:, 2].round(3).tolist()}).")
+    s = (z_m - t_cw[2]) / rays_w[:, 2]
+    return t_cw + rays_w * s[:, None]
+
+
+def fit_board_from_corners(px, fr, intr: common.Intrinsics, R_cw: np.ndarray, t_cw: np.ndarray,
+                           square_m: float, board_z_m: float, orientation: str, scene) -> dict:
+    """fit_board_from_four_corners for any N >= 3 sheet points of known board coordinates fr (e.g. the 49 lattice
+    corners): the rays meet z = board_z_m, and the legacy 2D model xy = R(yaw) diag(scale_rank, scale_file)
+    (nom - bc) + bc + d is fitted by least squares (the rotation-times-diagonal closest to the free affine)."""
+    px = np.asarray(px, float).reshape(-1, 2)
+    fr = np.asarray(fr, float).reshape(-1, 2)
+    if len(px) < 3:
+        raise ValueError(f"need >= 3 points ({len(px)})")
+    pts_w = ray_plane_points(px, intr, R_cw, t_cw, board_z_m)
+    bc = board_centre_xy(scene, square_m)
+    X = legacy_nom(fr, square_m, orientation, float(scene.cfg.board_gap)) - bc
+    Y = pts_w[:, :2]
+    sol, *_ = np.linalg.lstsq(np.column_stack([X, np.ones(len(X))]), Y, rcond=None)
+    A = sol[:2].T
+    th0 = np.arctan2(A[1, 0], A[0, 0])                 # rank axis direction
+    th1 = np.arctan2(-A[0, 1], A[1, 1])                # file axis direction, turned back by 90 deg
+    yaw = float(np.arctan2(np.sin(th0) + np.sin(th1), np.cos(th0) + np.cos(th1)))
+    R2 = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
+    s_rank, s_file = float(A[:, 0] @ R2[:, 0]), float(A[:, 1] @ R2[:, 1])
+    A2 = R2 @ np.diag([s_rank, s_file])
+    c = (Y - X @ A2.T).mean(0)
+    pred = X @ A2.T + c
+    pred_w3 = np.column_stack([pred, np.full(len(pred), board_z_m)])
+    rms_mm = float(np.sqrt(((Y - pred) ** 2).sum(1).mean()) * 1000.0)
+    uv = intr.project((pred_w3 - t_cw) @ R_cw)
+    rms_px = float(np.sqrt(((uv - px) ** 2).sum(1).mean()))
+    dxy = c - bc
+    return {"dx": float(dxy[0]), "dy": float(dxy[1]), "yaw_deg": float(np.degrees(yaw)),
+            "scale_rank": s_rank, "scale_file": s_file,
+            "sq_rank_mm": s_rank * square_m * 1000.0, "sq_file_mm": s_file * square_m * 1000.0,
+            "rms_mm": rms_mm, "rms_px": rms_px, "pts_w": pts_w, "n": int(len(px))}
+
+
+def legacy_session_fields(fit: dict, square_m: float, board_z_m: float, orientation: str) -> dict:
+    """The upstream-compatible 2D fields of a board_poses.json session (dx, dy, yaw, scales, drop / spare XY)."""
+    import chess_sim.config as C
+    centre_w = fit["pts_w"].mean(axis=0) if fit.get("centre_w") is None else np.asarray(fit["centre_w"], float)
+    half_file = 0.5 * fit["scale_file"] * 8 * square_m
+    return {
+        "dx": round(fit["dx"], 6),
+        "dy": round(fit["dy"], 6),
+        "yaw_deg": round(fit["yaw_deg"], 4),
+        "scale_rank": round(fit["scale_rank"], 5),
+        "scale_file": round(fit["scale_file"], 5),
+        "nominal_square_mm": round(square_m * 1000.0, 3),
+        "scale_rank_c28": round(fit["scale_rank"] * square_m / C.SQUARE, 5),
+        "scale_file_c28": round(fit["scale_file"] * square_m / C.SQUARE, 5),
+        "rms_mm": round(fit["rms_mm"], 3),
+        "rms_px": round(fit["rms_px"], 3),
+        "board_height_mm": round(board_z_m * 1000.0, 2),
+        "square_size_mm": round(0.5 * (fit["sq_rank_mm"] + fit["sq_file_mm"]), 2),
+        "square_rank_mm": round(fit["sq_rank_mm"], 2),
+        "square_file_mm": round(fit["sq_file_mm"], 2),
+        "orientation": orientation,
+        "board_centre_world": np.round(centre_w, 5).tolist(),
+        "drop_xy": [round(float(centre_w[0]), 4), round(float(centre_w[1] - half_file - 0.045), 4)],
+        "spare_xy": [round(float(centre_w[0] - 0.02), 4), round(float(centre_w[1] - half_file - 0.085), 4)],
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+
+
+def board_session(px, fr, q6, intr: common.Intrinsics, square_m: float, board_z_m: float, scene,
+                  orientation_cfg: str = "black", R_cw=None, t_cw=None, method: str = "lattice_7x7_pnp") -> dict:
+    """A board_poses.json session from sheet points px of known board coordinates fr (the 49 labelled lattice corners,
+    or 4 clicked outer corners): the full 6-DoF sheet pose T_base_board = T_base_cam(q6) . T_cam_board (solvePnP),
+    which BoardProjector uses (FK model 'pnp'), plus the legacy 2D fit (rays at board.yaml board_height_mm) for
+    upstream readers. Soft gate: nothing here refuses a session; PnP rms > 5 px, a sheet height > 10 mm off
+    board.yaml, a tilt > 5 deg, the legacy scale / residual checks (fit_acceptance) and an orientation that disagrees
+    with board.yaml are stored as `warnings` and the session is `accepted: true`."""
+    bp = _vision_import("board_projector")
+    px = np.asarray(px, float).reshape(-1, 2)
+    fr = np.asarray(fr, float).reshape(-1, 2)
+    if R_cw is None or t_cw is None:
+        R_cw, t_cw = cam_pose_world_exact(np.asarray(q6, float))
+    S_mm = square_m * 1000.0
+    pnp = bp.pnp_from_points(px, fr, intr, S_mm)
+    T_cb = pnp["T_cam_board"]
+    T_bb = bp.T_base_cam(R_cw, t_cw) @ T_cb
+
+    def world(f, r):
+        return T_bb[:3, :3] @ bp.board_frame_xyz(f, r, 0.0, S_mm) + T_bb[:3, 3]
+    centre = world(3.5, 4.5)
+    tilt = float(np.degrees(np.arccos(np.clip(T_bb[2, 2], -1.0, 1.0))))
+    # which end of the board faces the robot base (legacy convention: black = rank 8 nearest the base)
+    orientation = "black" if np.linalg.norm(world(3.5, 8)[:2]) < np.linalg.norm(world(3.5, 1)[:2]) else "white"
+    fit = fit_board_from_corners(px, fr, intr, R_cw, t_cw, square_m, board_z_m, orientation, scene)
+    problems = fit_acceptance(fit, square_m)
+    warnings = []
+    if pnp["rms_px"] > PNP_RMS_WARN_PX:
+        warnings.append(f"PnP reprojection rms {pnp['rms_px']:.2f} px > {PNP_RMS_WARN_PX:.0f} px (max "
+                        f"{pnp['max_px']:.1f} px): check the corner labels / intrinsics")
+    if abs(centre[2] * 1000.0 - board_z_m * 1000.0) > Z_WARN_MM:
+        warnings.append(f"PnP puts the sheet at z = {centre[2] * 1000:.1f} mm but board.yaml board_height_mm = "
+                        f"{board_z_m * 1000:.1f} mm (hand-eye / FK height error; the PnP pose is used)")
+    if tilt > TILT_WARN_DEG:
+        warnings.append(f"PnP sheet tilted {tilt:.1f} deg from the base plane (sheet not flat, or hand-eye / FK error)")
+    if orientation != str(orientation_cfg).lower():
+        warnings.append(f"board.yaml orientation is '{orientation_cfg}' but rank {'8' if orientation == 'black' else '1'}"
+                        f" is nearest the robot: the session uses '{orientation}'")
+    warnings += [f"legacy 2D fit: {p}" for p in problems]
+    fit["centre_w"] = centre
+    s = legacy_session_fields(fit, square_m, board_z_m, orientation)
+    s.update({
+        "fk_model": "pnp",
+        "T_base_board": np.round(T_bb, 9).tolist(),
+        "T_cam_board": np.round(T_cb, 9).tolist(),
+        "pnp_rms_px": round(pnp["rms_px"], 3),
+        "pnp_max_px": round(pnp["max_px"], 3),
+        "pnp_board_z_mm": round(float(centre[2] * 1000.0), 2),
+        "tilt_deg": round(tilt, 3),
+        "capture_joints": np.round(np.asarray(q6, float), 4).tolist(),
+        "accepted": True,
+        "acceptance": {"scale_tol": SCALE_TOL, "rms_px_max": RMS_PX_MAX, "pnp_rms_warn_px": PNP_RMS_WARN_PX,
+                       "problems": problems, "gate": "soft (warnings only)"},
+        "warnings": warnings,
+        "n": int(len(px)),
+        "n_used": int(pnp["n"]),
+        "method": method,
+        "source": f"Phase 2C ({method}: {len(px)} points, PnP rms {pnp['rms_px']:.2f} px, "
+                  f"{time.strftime('%Y-%m-%d %H:%M:%S')})",
+    })
+    if len(px) == 49:
+        s["lattice_px"] = np.round(px, 2).tolist()
+    return s
+
+
+def board_session_from_pnp(px49, q6, intr: common.Intrinsics, square_m: float, board_z_m: float, scene,
+                           orientation_cfg: str = "black", R_cw=None, t_cw=None) -> dict:
+    """board_session() from the 49 labelled inner corners (board_projector.inner_corners_fr order)."""
+    bp = _vision_import("board_projector")
+    return board_session(px49, bp.inner_corners_fr(), q6, intr, square_m, board_z_m, scene, orientation_cfg,
+                         R_cw, t_cw, method="lattice_7x7_pnp")
+
+
+def outer_corner_fr(orientation: str) -> np.ndarray:
+    """Board coordinates of the 4 outer grid corners in the click order (BoardProjector.outer_corner_fr)."""
+    if orientation == "black":   # h8, a8, a1, h1
+        return np.array([(7.5, 8.5), (-0.5, 8.5), (-0.5, 0.5), (7.5, 0.5)], float)
+    return np.array([(-0.5, 0.5), (7.5, 0.5), (7.5, 8.5), (-0.5, 8.5)], float)   # a1, h1, h8, a8
+
+
+def board_poses_doc(session: dict) -> dict:
+    return {"sessions": {"0": session}, "episodes": {"0": 0}}
+
+
+def write_board_poses(doc: dict, path=None) -> Path:
+    """Atomic write (temp file + os.replace) of board_poses.json (default custom/config/board_poses.json)."""
+    path = Path(path or BOARD_POSES_JSON)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(doc, indent=2))
+    os.replace(tmp, path)
+    return path
+
+
+def auto_lattice(frame_bgr: np.ndarray, intr: common.Intrinsics, q6, orientation: str, square_m: float,
+                 flip: bool = False) -> dict:
+    """FK-independent 7x7 lattice of an empty board (board_projector.detect_lattice / lattice_check / label_lattice).
+    The current board_poses.json, when present, only votes 0 vs 180 deg by direction. -> label_lattice() dict."""
+    bp = _vision_import("board_projector")
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY) if frame_bgr.ndim == 3 else frame_bgr
+    c = bp.detect_lattice(gray)
+    if c is None:
+        return {"ok": False, "reason": "7x7 inner corners not detected (board not empty / not fully in view?)"}
+    good, metrics = bp.lattice_check(c, intr)
+    if not good:
+        return {"ok": False, "reason": f"not a regular 7x7 lattice ({metrics['why']})"}
+    prior = None
+    if BOARD_POSES_JSON.exists():
+        try:
+            size = (frame_bgr.shape[1], frame_bgr.shape[0])
+            prior = bp.BoardProjector(q6=q6, size=size, intr=intr, verbose=False).fk_board_to_px(bp.inner_corners_fr())
+        except (Exception, SystemExit) as e:   # noqa: BLE001 -- the prior is optional
+            print(f"note: no FK direction prior ({e})", flush=True)
+    lab = bp.label_lattice(c, intr, gray, prior_uv=prior, flip=flip, side=orientation, square_mm=square_m * 1000.0)
+    lab.setdefault("info", {})["lattice_check"] = metrics
+    return lab
+
+
 def draw_overlay(frame_bgr: np.ndarray, intr: common.Intrinsics, R_cw: np.ndarray, t_cw: np.ndarray,
                  fit: dict, scene, square_m: float, board_z_m: float, orientation: str) -> np.ndarray:
     """Project all 64 square centers (a1..h8) and 9x9 grid lines onto the image."""
@@ -312,12 +531,19 @@ def draw_overlay(frame_bgr: np.ndarray, intr: common.Intrinsics, R_cw: np.ndarra
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--click", action="store_true", help="Click the 4 outer corners manually (default)")
-    ap.add_argument("--reclick", default=None, help="Re-click using saved board_raw.jpg + capture.json in this run dir")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--click", action="store_true",
+                    help="click the 4 outer corners instead of the automatic 7x7 lattice (also the fallback when the "
+                         "lattice is not found)")
+    ap.add_argument("--flip", action="store_true",
+                    help="automatic mode: take the other 0/180 deg labelling (when the overlay shows a1 at the wrong end)")
+    ap.add_argument("--reclick", default=None,
+                    help="re-fit from the saved board_raw.jpg + capture.json in this run dir (no camera / arm access)")
     ap.add_argument("--save-watch-pose", action="store_true",
-                    help="Store the capture joints as custom/config/poses.yaml:watch_pose (only if the fit is accepted)")
-    ap.add_argument("--force", action="store_true", help="Write board_poses.json even if the acceptance checks fail")
+                    help="store the capture joints as custom/config/poses.yaml:watch_pose")
+    ap.add_argument("--force", action="store_true",
+                    help="no-op, kept for old command lines: the fit is always written and problems are stored as "
+                         "warnings (soft gate)")
     ap.add_argument("--release-torque", action="store_true",
                     help="disable follower torque when done (default: torque is never touched; a held arm stays held)")
     args = ap.parse_args()
@@ -331,7 +557,6 @@ def main():
 
 
 def _main(args):
-
     bcfg = common.load_yaml("board.yaml")
     # NOMINAL square = board.yaml square_size_mm (30.0 mm printed sheet). board_poses.json stores it as
     # nominal_square_mm so scale_rank / scale_file (~1.0 on a 100 % print) are relative to it; legacy sessions without
@@ -343,6 +568,8 @@ def _main(args):
     orientation = str(bcfg.get("orientation", "black")).lower()
     scene = sim_overrides.custom_scene()
     intr = common.load_intrinsics((1920, 1080))
+    if args.force:
+        print("note: --force is a no-op now (soft gate: problems are stored as warnings)", flush=True)
 
     if args.reclick:
         out_dir = Path(args.reclick)
@@ -367,67 +594,51 @@ def _main(args):
     for w in joint_limit_warnings(q6):
         print(f"WARNING: {w}", flush=True)
     R_cw, t_cw = cam_pose_world_exact(q6)
-    clicked = click_four_corners(frame, orientation)
-    fit = fit_board_from_four_corners(clicked, intr, R_cw, t_cw, square_m, board_z_m, orientation, scene)
 
-    overlay = draw_overlay(frame, intr, R_cw, t_cw, fit, scene, square_m, board_z_m, orientation)
+    session = None
+    if not args.click:
+        lab = auto_lattice(frame, intr, q6, orientation, square_m, flip=args.flip)
+        if lab["ok"]:
+            info = lab["info"]
+            print(f"7x7 lattice: 49 corners, labelled by {info.get('chosen_by')} (parity {info.get('parity_chosen')}, "
+                  f"camera over board {info.get('camera_in_board')})", flush=True)
+            for w in info.get("warnings", []):
+                print(f"WARNING: {w}", flush=True)
+            session = board_session_from_pnp(lab["px"], q6, intr, square_m, board_z_m, scene, orientation, R_cw, t_cw)
+            session["lattice_info"] = {k: info[k] for k in ("chosen_by", "votes", "parity_chosen", "camera_in_board",
+                                                            "fk_direction") if k in info}
+        else:
+            print(f"7x7 lattice not found ({lab['reason']}): falling back to 4 clicks", flush=True)
+    if session is None:
+        clicked = click_four_corners(frame, orientation)
+        session = board_session(clicked, outer_corner_fr(orientation), q6, intr, square_m, board_z_m, scene, orientation, R_cw, t_cw,
+                                method="four_corner_click_pnp")
+        session["clicked_outer_px"] = clicked.round(1).tolist()
+
+    poses_doc = board_poses_doc(session)
+    bp = _vision_import("board_projector")
+    proj = bp.BoardProjector(q6=q6, size=(frame.shape[1], frame.shape[0]), poses=poses_doc, intr=intr, verbose=False)
+    overlay = proj.draw(frame, show_fk=False)
     overlay_path = out_dir / "board_overlay.jpg"
     cv2.imwrite(str(overlay_path), overlay)
 
-    problems = fit_acceptance(fit, square_m)
-    if problems:
-        print("\nFIT NOT ACCEPTED:\n  " + "\n  ".join(problems), flush=True)
-        if not args.force:
-            print(f"board_poses.json NOT written (overlay: {common.rel(overlay_path)}); re-run with --reclick "
-                  f"{common.rel(out_dir)} or pass --force", flush=True)
-            raise SystemExit(2)
-
-    centre_w = fit["pts_w"].mean(axis=0)
-    poses_doc = {
-        "sessions": {
-            "0": {
-                "dx": round(fit["dx"], 6),
-                "dy": round(fit["dy"], 6),
-                "yaw_deg": round(fit["yaw_deg"], 4),
-                "scale_rank": round(fit["scale_rank"], 5),
-                "scale_file": round(fit["scale_file"], 5),
-                "nominal_square_mm": round(square_m * 1000.0, 3),
-                "accepted": not problems,
-                "acceptance": {"scale_tol": SCALE_TOL, "rms_px_max": RMS_PX_MAX, "problems": problems},
-                "scale_rank_c28": round(fit["scale_rank"] * square_m / C.SQUARE, 5),
-                "scale_file_c28": round(fit["scale_file"] * square_m / C.SQUARE, 5),
-                "rms_mm": round(fit["rms_mm"], 3),
-                "rms_px": round(fit["rms_px"], 3),
-                "n": 4,
-                "n_used": 4,
-                "board_height_mm": round(board_z_m * 1000.0, 2),
-                "square_size_mm": round(0.5 * (fit["sq_rank_mm"] + fit["sq_file_mm"]), 2),
-                "square_rank_mm": round(fit["sq_rank_mm"], 2),
-                "square_file_mm": round(fit["sq_file_mm"], 2),
-                "orientation": orientation,
-                "clicked_outer_px": clicked.round(1).tolist(),
-                "board_centre_world": np.round(centre_w, 5).tolist(),
-                "drop_xy": [round(float(centre_w[0]), 4), round(float(centre_w[1] - 0.5 * fit["scale_file"] * 8 * square_m - 0.045), 4)],
-                "spare_xy": [round(float(centre_w[0] - 0.02), 4), round(float(centre_w[1] - 0.5 * fit["scale_file"] * 8 * square_m - 0.085), 4)],
-                "source": f"Phase 2C (4-corner ray-plane fit, sq={fit['sq_rank_mm']:.1f}x{fit['sq_file_mm']:.1f}mm, {time.strftime('%Y-%m-%d %H:%M:%S')})",
-                "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            }
-        },
-        "episodes": {"0": 0},
-    }
-    BOARD_POSES_JSON.write_text(json.dumps(poses_doc, indent=2))
+    for w in session["warnings"]:
+        print(f"WARNING: {w}", flush=True)
+    write_board_poses(poses_doc)
     if args.save_watch_pose:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vision"))
-        import common_vision
-        common_vision.save_pose("watch_pose", q6, f"Phase 2C capture {common.rel(out_dir)}")
+        _vision_import("common_vision").save_pose("watch_pose", q6, f"Phase 2C capture {common.rel(out_dir)}")
 
-    print(f"\nPhase 2C Board Calibration COMPLETE:")
-    print(f"  Board centre (world): {np.round(centre_w * 1000, 1).tolist()} mm")
-    print(f"  Measured square pitch: {fit['sq_rank_mm']:.2f} mm (rank) x {fit['sq_file_mm']:.2f} mm (file)")
-    print(f"  Pose offset: dx={fit['dx']*1000:+.2f} mm, dy={fit['dy']*1000:+.2f} mm, yaw={fit['yaw_deg']:+.2f} deg")
-    print(f"  Corner fit residual: {fit['rms_mm']:.2f} mm ({fit['rms_px']:.2f} px)")
+    cw = np.asarray(session["board_centre_world"])
+    print(f"\nPhase 2C Board Calibration COMPLETE ({session['method']}):")
+    print(f"  Board centre (world, PnP): {np.round(cw * 1000, 1).tolist()} mm; tilt {session['tilt_deg']:.2f} deg; "
+          f"PnP rms {session['pnp_rms_px']:.2f} px")
+    print(f"  Legacy 2D fit at z = {board_z_m * 1000:.1f} mm: square {session['square_rank_mm']:.2f} (rank) x "
+          f"{session['square_file_mm']:.2f} (file) mm, dx={session['dx'] * 1000:+.2f} mm dy={session['dy'] * 1000:+.2f} mm "
+          f"yaw={session['yaw_deg']:+.2f} deg, residual {session['rms_mm']:.2f} mm ({session['rms_px']:.2f} px)")
+    print(f"  {len(session['warnings'])} warning(s) stored; accepted (soft gate)")
     print(f"  Saved: {common.rel(BOARD_POSES_JSON)}")
     print(f"  Verify overlay image: {common.rel(overlay_path)}")
+    print("  Next: square_classifier.py --calibrate-empty / --calibrate-start (or custom/scripts/setup_board.py)")
 
     win = "Phase 2C Overlay Verification (press any key to close)"
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
